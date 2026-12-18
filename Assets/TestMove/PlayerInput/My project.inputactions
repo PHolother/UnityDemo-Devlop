@@ -201,7 +201,7 @@
                     "id": "8c8e490b-c610-4785-884f-f04217b23ca4",
                     "path": "<Mouse>/delta",
                     "interactions": "",
-                    "processors": "MouseDeltaDeadzone(min=1)",
+                    "processors": "MouseDeltaDeadzone",
                     "groups": ";Keyboard&Mouse",
                     "action": "Look",
                     "isComposite": false,

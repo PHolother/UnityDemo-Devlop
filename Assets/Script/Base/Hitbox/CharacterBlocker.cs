@@ -19,6 +19,12 @@ namespace Script.Base.Hitbox
         
         [Tooltip("最小保持距离,角色间至少保持这个距离")]
         public float minDistance = 0.5f;
+
+        [Tooltip("阻挡推挤开关：true=保持现有行为（把自己从贴近的角色身边推开）；" +
+                 "false=不推挤（只保留 CC 互挡，不再主动位移）。\n" +
+                 "BOSS 失衡期由 BossAIController 置 false：失衡窗口内 BOSS 不做主动走位，" +
+                 "推挤会把 BOSS 持续推走＝表现为「失衡后滑步」（用户口径 2026-10-18）")]
+        public bool pushEnabled = true;
         
         [Header("层级设置")]
         [Tooltip("哪些层级的角色会互相阻挡")]
@@ -107,7 +113,40 @@ namespace Script.Base.Hitbox
         void Update()
         {
             if (fitToHurtbox) FitBlockerToHurtbox();
+            EnsureSelfIgnore();
             BlockCharacters();
+        }
+
+        /// <summary>
+        /// 每帧自检「自己的 CC × 自己的 BlockerCapsule」是否仍处于 IgnoreCollision 状态。
+        /// collider 被外部禁用再启用会丢 IgnoreCollision 对；不补回来时，下一次 CC.Move 的
+        /// overlap recovery 会把宿主沿胶囊轴顶出去 —— 本文件 2026-10-15 那条「自举升空」坑同源。
+        /// </summary>
+        private void EnsureSelfIgnore()
+        {
+            if (controller == null || blockerCapsule == null) return;
+            if (!blockerCapsule.gameObject.activeInHierarchy) return;
+            if (!Physics.GetIgnoreCollision(controller, blockerCapsule))
+                Physics.IgnoreCollision(controller, blockerCapsule);
+        }
+
+        /// <summary>
+        /// 外部系统（突刺穿体 / 处决 / 攻击吸附 / 大招）重新启用 BlockerCapsule 后，必须立刻调用本方法。
+        /// 原因：GameObject.SetActive(false→true) 会让 IgnoreCollision 对失效，而宿主 CC 的 Move 可能
+        /// 早于本组件的 Update（没有固定执行顺序）⇒ 实机「突刺收尾把 BOSS 顶上天」（2026-10-23）。
+        /// </summary>
+        public static void RestoreSelfIgnore(GameObject ownerRoot)
+        {
+            if (ownerRoot == null) return;
+            var cc = ownerRoot.GetComponent<CharacterController>();
+            if (cc == null) return;
+            foreach (var t in ownerRoot.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null || t.name != "BlockerCapsule" || !t.gameObject.activeInHierarchy) continue;
+                var col = t.GetComponent<Collider>();
+                if (col != null && !Physics.GetIgnoreCollision(cc, col))
+                    Physics.IgnoreCollision(cc, col);
+            }
         }
 
         /// <summary>
@@ -137,10 +176,32 @@ namespace Script.Base.Hitbox
             float height = Mathf.Clamp(worldHeight, minHeight, maxHeight);
             height = Mathf.Max(height, radius * 2f); // 胶囊约束 height >= 2*radius
 
-            // 位置：世界中心；朝向：胶囊轴向对齐 Hurtbox 本地 up
-            Vector3 centerOffsetLocal = Vector3.zero; // 胶囊 center 用本地 (0,0,0)，把节点摆在中心-半高*轴
-            Vector3 axis = worldUp.normalized;
-            Vector3 nodePos = worldCenter;
+            // ★ 2026-10-15 致命修复（用户报「BOSS 跳劈把玩家挤到天上、下不来」）：
+            //   实体阻挡胶囊必须【收进角色自己的 CharacterController】里。原实现按 Hurtbox 原样贴合：
+            //   BOSS 的 Hurtbox 世界半径 0.71 / 高 2.62，而它的 CC 只有 0.3 / 2 ⇒ 相邻角色的 CC 会
+            //   **永久陷在阻挡胶囊里**（两人的 CC 只互相挡在 0.6m，而胶囊表面在 1.0m 外）。
+            //   PhysX 的 CharacterController overlap recovery 对深重叠会把角色沿胶囊轴向顶出去：
+            //   实测（确定性装置：BOSS 贴身 0.8m 触发跳劈）玩家 y 从 0.05 被顶到自身胶囊顶 0.95、
+            //   再被顶到 BOSS 胶囊顶 3.17 后卡死（grounded=0 但每帧被顶回去 ⇒ 重力下不来）。
+            //   收进 CC 后不再产生「凭空多出来」的深重叠 ⇒ 顶不动；角色间物理阻挡仍由 CC 互撞 +
+            //   BlockCharacters() 提供（本胶囊不再承担额外体积阻挡）。
+            if (controller != null)
+            {
+                radius = Mathf.Min(radius, controller.radius);
+                height = Mathf.Min(height, controller.height);
+                height = Mathf.Max(height, radius * 2f); // 胶囊约束 height >= 2*radius
+            }
+
+            // 位置/朝向/圆心都对齐自己的 CC（不再跟随 Hurtbox 的骨骼偏移），保证胶囊完全落在 CC 内
+            Vector3 centerOffsetLocal = controller != null ? controller.center : Vector3.zero;
+            Vector3 axis = controller != null ? controller.transform.up : worldUp.normalized;
+            Vector3 nodePos = controller != null ? controller.transform.position : worldCenter;
+
+            // 自身 CC 与自己的阻挡胶囊必须互不碰撞：否则等于给自己脚下塞了一块地板，
+            // 每帧都会被 overlap recovery 往上顶一点（自举升空）。
+            // 注：IgnoreCollision 对会在 collider 被禁用/重新启用后失效，故这里每次自检重设。
+            if (controller != null && !Physics.GetIgnoreCollision(controller, blocker))
+                Physics.IgnoreCollision(controller, blocker);
 
             // 未变化则跳过
             Vector3 fit = new Vector3(radius, height, 0f);
@@ -151,27 +212,18 @@ namespace Script.Base.Hitbox
 
             blocker.radius = radius;
             blocker.height = height;
-            blocker.direction = CapsuleToDirection(worldUp);
+            blocker.direction = 1; // 节点旋转已对齐角色朝向：胶囊轴恒为本地 Y
             blocker.center = centerOffsetLocal;
             blocker.transform.position = nodePos;
-            blocker.transform.rotation = Quaternion.FromToRotation(Vector3.up, axis);
+            blocker.transform.rotation = controller != null ? controller.transform.rotation : Quaternion.FromToRotation(Vector3.up, axis);
         }
 
-        /// <summary>
-        /// 把世界方向向量映射到 CapsuleCollider.direction 枚举（0=X 1=Y 2=Z，按本地轴最近者）。
-        /// Hurtbox 胶囊沿本地 Y，若其骨骼大幅旋转则用最近轴近似（阻挡用途足够）。
-        /// </summary>
-        private int CapsuleToDirection(Vector3 worldUp)
-        {
-            // 节点旋转已对齐轴，collider 本身用 Y 轴即可
-            return 1;
-        }
-        
         /// <summary>
         /// 执行角色阻挡逻辑
         /// </summary>
         private void BlockCharacters()
         {
+            if (!pushEnabled) return;   // 推挤被暂停（BOSS 失衡期禁滑步）
             if (controller == null || !controller.enabled) return;
             
             // 检测周围的碰撞体

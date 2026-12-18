@@ -14,6 +14,13 @@ namespace Script.Player
         [Tooltip("武器下的 HitboxController 组件")]
         public HitboxController hitboxController;
 
+        private PlayerSkill playerSkill; // 突刺的 EnableHitbox 事件走简化分支
+
+        private void Start()
+        {
+            playerSkill = GetComponent<PlayerSkill>();
+        }
+
         /// <summary>
         /// 启用 Hitbox（由 Animation Event 调用）
         /// </summary>
@@ -26,6 +33,14 @@ namespace Script.Player
             else
             {
                 Debug.LogWarning("KatanaAnimationEvents: HitboxController 未指定！");
+            }
+
+            // 突刺（SPAttack02 的 EnableHitbox 事件）只开关碰撞箱：
+            // 伤害/削韧在施放时已定（skillDamage 绝对值），不消耗普攻体力、不设段位伤害、不播连段刀光
+            // 突刺音已在 PlayerSkill.TrySkill 按下瞬间播放（用户 2026-10-21 口径），这里不再出声。
+            if (playerSkill != null && playerSkill.IsSkillActive)
+            {
+                return;
             }
 
             // 每次挥刀（开 hitbox）通知 PlayerAttack：扣体力（按段每次挥刀消耗）+ 设伤害

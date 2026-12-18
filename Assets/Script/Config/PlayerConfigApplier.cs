@@ -37,8 +37,13 @@ public class PlayerConfigApplier : MonoBehaviour
     }
 
     /// <summary>
-    /// 重新读取 xlsx 的 PlayerBase + PlayerAttribute Sheet 并应用到组件。
-    /// PlayerBase：移动/闪避等基础参数；PlayerAttribute：血量/法力/体力等可见属性。
+    /// 重新读取 xlsx 的 PlayerBase + PlayerAttribute + PlayerBattleWill + PlayerSkill + PlayerAttack +
+    /// PlayerDefense + PlayerUlt Sheet 并应用到组件。
+    /// PlayerBase：移动/闪避等基础参数 + 鼠标视角死区（lookDeadzonePixels）；
+    /// PlayerAttribute：血量/法力/体力等可见属性（攻击连段消耗/伤害已移到 PlayerAttack 表）；
+    /// PlayerAttack：普攻参数（表首部=攻击连段消耗/伤害，其后=攻击吸附参数）；
+    /// PlayerBattleWill：战意系统参数（含战意加速倍率 burstSpeedMultiplier）；
+    /// PlayerUlt：大招/绝招参数（由 PlayerBattleWill 迁出）。
     /// 表格式：参数名,值,说明（第三列仅供阅读，程序只读前两列；# 开头的行是注释分组）。
     /// </summary>
     public void ApplyConfig()
@@ -46,18 +51,33 @@ public class PlayerConfigApplier : MonoBehaviour
         cfg = new Dictionary<string, string>();
         LoadKeyValueSheet("PlayerBase");
         LoadKeyValueSheet("PlayerAttribute");
+        LoadKeyValueSheet("PlayerBattleWill");
+        LoadKeyValueSheet("PlayerSkill");
+        LoadKeyValueSheet("PlayerAttack");
+        LoadKeyValueSheet("PlayerDefense");
+        LoadKeyValueSheet("PlayerUlt");   // 大招（从 PlayerBattleWill 拆出的独立工作表）
 
         appliedCount = 0;
 
-        // 字段名直接匹配：PlayerMove / PlayerDodge（基础参数，玩家根）、
-        // Health / Mana / Stamina（属性组件在 BattleAttributes 子物体上）、
+        // 字段名直接匹配：PlayerMove / PlayerDodge / CombatHandler（基础与命中反馈，玩家根）、
+        // PlayerLookDeadzone（鼠标视角死区 lookDeadzonePixels）、
+        // PlayerSkill（突刺）/ PlayerUltimateSkill（绝招，PlayerUlt 表）/ PlayerExecution（处决，PlayerAttack 表 executeDamage）、
+        // Health / Mana / Stamina / BattleWill（属性/战意组件在 BattleAttributes 物体上）、
         // PlayerUIManager（UI 配置，Canvas 下独立物体）
         var playerRoot = transform.root;
         ApplyToObject(playerRoot.GetComponent<PlayerMove>());
         ApplyToObject(playerRoot.GetComponent<PlayerDodge>());
+        ApplyToObject(playerRoot.GetComponent<PlayerLookDeadzone>());   // 鼠标视角死区（PlayerBase 表 lookDeadzonePixels）
+        ApplyToObject(playerRoot.GetComponent<PlayerAttack>());
+        ApplyToObject(playerRoot.GetComponent<PlayerSkill>());
+        ApplyToObject(playerRoot.GetComponent<PlayerUltimateSkill>());
+        ApplyToObject(playerRoot.GetComponent<PlayerGuardController>());
+        ApplyToObject(playerRoot.GetComponent<CombatHandler>());
+        ApplyToObject(playerRoot.GetComponent<PlayerExecution>());   // 处决伤害契约（表键 executeDamage）
         ApplyToObject(GetComponentInChildren<Health>(true));
         ApplyToObject(GetComponentInChildren<Mana>(true));
         ApplyToObject(GetComponentInChildren<Stamina>(true));
+        ApplyToObject(GetComponentInChildren<BattleWill>(true));
         var uiManager = GameObject.Find("PlayerUIManager");
         if (uiManager != null)
         {
@@ -66,7 +86,7 @@ public class PlayerConfigApplier : MonoBehaviour
 
         if (logReload)
         {
-            Debug.Log($"[PlayerConfig] 已应用 {configFileName}（PlayerBase+PlayerAttribute）：{appliedCount} 个参数（xlsx 优先 → Inspector 兜底）");
+            Debug.Log($"[PlayerConfig] 已应用 {configFileName}（PlayerBase/PlayerAttribute/PlayerBattleWill/PlayerSkill/PlayerAttack/PlayerDefense/PlayerUlt）：{appliedCount} 个参数（xlsx 优先 → Inspector 兜底）");
         }
     }
 

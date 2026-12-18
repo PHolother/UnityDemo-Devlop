@@ -24,6 +24,15 @@ namespace Script.Base.BattleAttribute
         [Tooltip("停止消耗后延迟开始恢复（秒）")]
         public float staminaRegenDelay = 1f;
 
+        [Header("调试")]
+        [Tooltip("调试：无限体力（开始界面「调试选项」运行时开启）。开启后消耗不扣减、始终视为充足。" +
+                 "未开启时行为与原来逐字节一致")]
+        public bool debugInfiniteStamina;
+
+        [Header("恢复倍率（外部系统临时压低）")]
+        [Tooltip("当前恢复速度倍率（1=正常；防御系统如 PlayerGuardController 在格挡期间设置）")]
+        [SerializeField] private float regenMultiplier = 1f;
+
         // 当前体力（float，支持平滑恢复的亚单位精度）
         private float currentStamina;
         // 最近一次消耗的时间：恢复只在"停耗 staminaRegenDelay 秒后"开始
@@ -46,7 +55,7 @@ namespace Script.Base.BattleAttribute
             if (Time.time - lastConsumeTime < staminaRegenDelay) return;
 
             float prev = currentStamina;
-            currentStamina = Mathf.Min(maxStamina, currentStamina + staminaRegenRate * Time.deltaTime);
+            currentStamina = Mathf.Min(maxStamina, currentStamina + staminaRegenRate * regenMultiplier * Time.deltaTime);
             float change = currentStamina - prev;
             if (change > 0.001f)
             {
@@ -62,6 +71,11 @@ namespace Script.Base.BattleAttribute
         public bool ConsumeStamina(float amount)
         {
             if (amount <= 0f) return false;
+            if (debugInfiniteStamina)
+            {
+                currentStamina = maxStamina;   // 调试：永远满，调用方拿到"消耗成功"
+                return true;
+            }
             if (currentStamina < amount) return false; // 体力不足
 
             float prev = currentStamina;
@@ -79,6 +93,30 @@ namespace Script.Base.BattleAttribute
         }
 
         /// <summary>
+        /// 平滑消耗（每帧小量扣减，供疾跑等持续消耗使用）：静默（不打印日志，避免每帧刷屏）。
+        /// </summary>
+        /// <param name="amount">本帧消耗量（通常 = 每秒消耗 × Time.deltaTime）</param>
+        /// <returns>扣减后是否仍有体力（false = 已耗尽，调用方应停止该持续消耗）</returns>
+        public bool DrainStamina(float amount)
+        {
+            if (amount <= 0f) return false;
+            if (debugInfiniteStamina)
+            {
+                currentStamina = maxStamina;   // 调试：持续消耗也不掉
+                return true;
+            }
+            if (currentStamina <= 0f) return false;
+
+            float prev = currentStamina;
+            currentStamina = Mathf.Max(0f, currentStamina - amount);
+            lastConsumeTime = Time.time;   // 持续消耗期间不触发恢复
+
+            float change = currentStamina - prev;
+            if (change < -0.0001f) onStaminaChanged.Invoke(change);
+            return currentStamina > 0f;
+        }
+
+        /// <summary>
         /// 直接恢复体力（外部接口，如道具/特殊效果）。
         /// </summary>
         public void RestoreStamina(float amount)
@@ -91,6 +129,28 @@ namespace Script.Base.BattleAttribute
             {
                 onStaminaChanged.Invoke(change);
             }
+        }
+
+        /// <summary>
+        /// 调试选项「玩家无限体力」入口：开=消耗不扣减且立即回满；关=恢复正常体力规则。
+        /// </summary>
+        public void SetDebugInfiniteStamina(bool on)
+        {
+            debugInfiniteStamina = on;
+            if (on)
+            {
+                currentStamina = maxStamina;
+                lastConsumeTime = -999f;
+                onStaminaChanged.Invoke(0f);   // 变化量 0：通知 UI 读当前值刷新
+            }
+        }
+
+        /// <summary>
+        /// 设置恢复速度倍率（外部防御系统用：格挡期间压低恢复）。1=正常，0.2=原速 20%。
+        /// </summary>
+        public void SetRegenMultiplier(float multiplier)
+        {
+            regenMultiplier = Mathf.Max(0f, multiplier);
         }
 
         /// <summary>

@@ -22,6 +22,28 @@ public static class ConfigRefreshMenu
 
         var all = UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsInactive.Include, FindObjectsSortMode.None);
 
+        // 0. 预检：配表文件必须可读。被 Excel/WPS 独占时给出明确弹窗，
+        //    否则会出现"点了菜单却没反应、只有一条容易忽略的 Warning"的假成功。
+        var badFiles = new List<string>();
+        foreach (var mb in all)
+        {
+            if (mb == null || !mb.GetType().Name.EndsWith("ConfigApplier")) continue;
+            var fnField = mb.GetType().GetField("configFileName",
+                BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public);
+            string fn = fnField != null ? (string)fnField.GetValue(mb) : null;
+            if (string.IsNullOrEmpty(fn) || badFiles.Contains(fn)) continue;
+            if (!Script.Config.XlsxConfigLoader.CanRead(fn, out string err)) badFiles.Add($"{fn}\n    {err}");
+        }
+        if (badFiles.Count > 0)
+        {
+            string detail = string.Join("\n", badFiles);
+            Debug.LogError($"[ConfigRefresh] 配表不可读，刷新已中止：\n{detail}");
+            EditorUtility.DisplayDialog("刷新配表失败",
+                $"以下配表无法读取：\n\n{detail}\n\n请先关闭 Excel/WPS 中打开的表格，再重新执行 Window/Refresh Config XLSX。",
+                "知道了");
+            return;
+        }
+
         // 1. 刷新所有 *ConfigApplier
         foreach (var applier in all)
         {
@@ -34,10 +56,13 @@ public static class ConfigRefreshMenu
             string fileName = (string)fnField.GetValue(applier);
             if (string.IsNullOrEmpty(fileName)) continue;
 
-            // 合并 BossBase + BossAI 两个 Sheet 的键值对（参数名 → 值）
+            // 合并该文件实际存在的 BossBase + BossAI 键值对（参数名 → 值）。
+            // PlayerConfig.xlsx 没有这两个 Sheet，先按工作簿实际内容过滤，避免误报"找不到 Sheet"。
             var cfg = new Dictionary<string, string>();
+            var available = Script.Config.XlsxConfigLoader.GetSheetNames(fileName);
             foreach (string sheet in new[] { "BossBase", "BossAI" })
             {
+                if (!available.Contains(sheet)) continue;
                 var (h, rows) = Script.Config.XlsxConfigLoader.LoadRows(fileName, sheet);
                 if (h == null) continue;
                 foreach (var row in rows)
@@ -68,10 +93,30 @@ public static class ConfigRefreshMenu
             }
         }
 
-        if (applied > 0 || reloadedTable)
+        // 3. 调用所有 *ConfigApplier 的 ApplyConfig（PlayerConfigApplier 等）。
+        //    注意不能走 ConfigRefreshHub.RefreshAll：hub 注册发生在 OnEnable，
+        //    编辑器非 Play 模式下不运行、注册表恒空——菜单刷新必须直接调用。
+        int applierApplied = 0;
+        foreach (var applier in all)
+        {
+            if (applier == null) continue;
+            if (!applier.GetType().Name.EndsWith("ConfigApplier")) continue;
+            var m = applier.GetType().GetMethod("ApplyConfig",
+                BindingFlags.Public | BindingFlags.Instance);
+            if (m != null)
+            {
+                m.Invoke(applier, null);
+                var cntField = applier.GetType().GetField("appliedCount",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                if (cntField != null) applierApplied += (int)cntField.GetValue(applier);
+            }
+        }
+
+        int total = applied + applierApplied;
+        if (total > 0 || reloadedTable)
         {
             EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
-            Debug.Log($"[ConfigRefresh] 已刷新 {applied} 个参数 + 重载招式表={reloadedTable}（Window/Refresh Config XLSX）");
+            Debug.Log($"[ConfigRefresh] 已刷新 {total} 个参数（序列化回写 {applied} + applier {applierApplied}）+ 重载招式表={reloadedTable}（Window/Refresh Config XLSX）");
         }
         else
         {

@@ -62,6 +62,10 @@
 !/Assets/Resources/
 !/Assets/Resources/**
 
+# 音效资产（程序化合成 + 后续外找素材）：场景按 GUID 引用，必须入库，否则新 clone 会丢引用
+!/Assets/Artwork/Sound/
+!/Assets/Artwork/Sound/**
+
 # 刀光 Wipe shadergraph 衍生资产（角向揭示：材质+预制体，逐文件白名单，美术包其余内容仍不入库）
 !/Assets/Artwork/
 !/Assets/Artwork/Slash Effect/
@@ -126,6 +130,16 @@ DevLog.md
 /Versions/*/*/Versions/**
 
 # ============================================
+# 第十步：保留 Memory 文档总库（报告/教训/交接/计划/速查/日志）
+#   总索引 = Memory/README.md；整理约定见 AGENTS.md
+# ============================================
+!/Memory/
+!/Memory/**
+
+# DevLog 保持不跟踪（历史决定：避免回档丢失原文），显式压过上面的白名单
+/Memory/log/DevLog.md
+
+# ============================================
 # 忽略 Unity 缓存文件夹
 # ============================================
 /Library/
@@ -162,3 +176,6 @@ DevLog.md
 # ============================================
 .DS_Store
 Thumbs.db
+
+# Excel 临时锁文件（~$xxx.xlsx）不入库
+~$*

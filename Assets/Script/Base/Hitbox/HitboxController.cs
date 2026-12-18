@@ -16,9 +16,23 @@ namespace Script.Base.Hitbox
         [Tooltip("攻击者根物体，留空则自动设为transform.root")]
         public GameObject attacker;
 
+        [Header("Debug")]
+        [Tooltip("碰撞箱调试可视化：Scene 视图 Gizmos 线框 + Play 模式 DrawLine 胶囊线框 + Game 视图标记。默认关闭")]
+        [SerializeField] private bool debugShowHitboxVisuals = false;
+        [Tooltip("旧轨迹探针（每 0.05s 记 pivot 位置/minY 到 ProbeLogs/hitbox_trajectory_log.txt）。默认关闭：它只记 collider.transform.position（pivot），判不出刀刃胶囊是否真的碰到玩家；且无条件追加，会把文件撑到几十 MB、跨局拼接后无法按 session 对齐。标定请用下面的刀刃体积探针")]
+        [SerializeField] private bool debugTrajectoryProbe = false;
+        [Tooltip("刀刃弧线探针（推荐开）：每 0.05s 在整个攻击状态内采样（不论攻击盒开没开），写入 ProbeLogs/blade_arc_log.txt。\n" +
+                 "这是「伤害帧该放在哪」的唯一真值来源：2026-10-15 回身斩就是靠它才发现——伤害窗开在抬剑段，真正的挥砍段在它之后 0.3~0.6s")]
+        [SerializeField] private bool debugBladeArcProbe = true;
+        [Tooltip("刀刃体积标定探针（推荐开）：每 0.05s 在「伤害帧开着」的时段用 Physics.OverlapCapsule 精确判定「刀刃胶囊是否压到玩家 Hurtbox」，连同胶囊两端世界坐标/半径写入 ProbeLogs/blade_volume_log.txt。这份数据是用来校准伤害帧时序（OnDamageStart/End）与刀身碰撞箱尺寸的真值")]
+        [SerializeField] private bool debugBladeVolumeProbe = true;
+
         [Header("命中事件")]
         [Tooltip("命中时触发的事件 (attacker, battleAttribute, targetRoot, damage)")]
         public UnityEvent<GameObject, GameObject, GameObject, int> OnHit;
+
+        [Tooltip("命中时触发的事件（附带接触点），由 PlayerHitVFX 等代码用 += 订阅（Vector3 无法持久序列化，故用 C# event）")]
+        public event System.Action<GameObject, GameObject, GameObject, int, Vector3> OnHitAtPoint;
 
         // Hurtbox Layer索引
         private int hurtBoxLayerIndex;
@@ -67,6 +81,8 @@ namespace Script.Base.Hitbox
         /// 找出剑接近玩家（Y<玩家高度）的时刻（用于校准伤害帧）。
         /// </summary>
         private float probeLastTime = -1f;
+        private float bladeProbeLastTime = -1f;
+        private float bladeArcLastTime = -1f;
         private void Update()
         {
             try
@@ -77,13 +93,33 @@ namespace Script.Base.Hitbox
                 if (anim == null) return;
 
                 // Play 模式可视化：每帧画 hitbox 胶囊轮廓（Scene 视图 Debug.DrawLine）
-                DrawHitboxDebugLines();
+                if (debugShowHitboxVisuals) DrawHitboxDebugLines();
+
+                // ===== 刀刃体积标定探针（只在伤害帧开着时采样）=====
+                if (debugBladeVolumeProbe && Time.time - bladeProbeLastTime >= 0.05f && AnyColliderEnabled())
+                {
+                    bladeProbeLastTime = Time.time;
+                    ProbeBladeVolume(anim);
+                }
+
+                // ===== 刀刃弧线探针：整个攻击状态都采样（不论攻击盒开没开）=====
+                // 用于回答"伤害帧到底该放在 clip 的哪个时刻"。
+                if (debugBladeArcProbe && Time.time - bladeArcLastTime >= 0.05f)
+                {
+                    bladeArcLastTime = Time.time;
+                    var arcClips = anim.GetCurrentAnimatorClipInfo(0);
+                    if (arcClips.Length > 0 && IsAttackClip(arcClips[0].clip.name))
+                        ProbeBladeVolume(anim, true);
+                }
+
+                // 旧轨迹探针默认关闭：见字段注释（判不出接触 + 文件爆炸）
+                if (!debugTrajectoryProbe) return;
 
                 var clips = anim.GetCurrentAnimatorClipInfo(0);
                 if (clips.Length == 0) return;
                 string stateName = clips[0].clip.name;
                 // 只记录 BOSS 攻击动画（FocusEnergy/Attack 等）
-                bool isAttack = stateName.Contains("Attack") || stateName.Contains("FocusEnergy") || stateName.Contains("Spike") || stateName.Contains("Sweep");
+                bool isAttack = IsAttackClip(stateName);
                 if (!isAttack) return;
                 if (Time.time - probeLastTime < 0.05f) return;
                 probeLastTime = Time.time;
@@ -280,10 +316,20 @@ namespace Script.Base.Hitbox
         }
 
         /// <summary>
-        /// 由子物体HitboxPart调用的内部处理方法
+        /// 由子物体HitboxPart调用的内部处理方法（未知命中部件的兼容重载，接触点退化为目标碰撞体位置）
         /// </summary>
         /// <param name="other">触发碰撞的Collider</param>
         public void OnChildTrigger(Collider other)
+        {
+            OnChildTrigger(other, null);
+        }
+
+        /// <summary>
+        /// 由子物体HitboxPart调用的内部处理方法
+        /// </summary>
+        /// <param name="other">触发碰撞的Collider</param>
+        /// <param name="hitPart">发起命中的HitboxPart碰撞体（用于计算接触点，可为空）</param>
+        public void OnChildTrigger(Collider other, Collider hitPart)
         {
             // 检查是否为空
             if (other == null) return;
@@ -325,6 +371,27 @@ namespace Script.Base.Hitbox
             // 获取伤害值
             int damage = currentDamageProvider.GetDamage();
 
+            // 接触点：取 hitPart 胶囊上离目标碰撞体中心最近的端点（≈刀尖，武器远端先接触目标）。
+            // 之前的"双 ClosestPoint 平均"会滑向刀身中段，不符合"刀尖与身体接触"的视觉预期。
+            Vector3 hitPoint = other.transform.position;
+            if (hitPart != null)
+            {
+                CapsuleCollider cap = hitPart as CapsuleCollider;
+                if (cap != null)
+                {
+                    Vector3 p1, p2;
+                    GetCapsuleEndpoints(cap, out p1, out p2);
+                    Vector3 targetCenter = other.bounds.center;
+                    hitPoint = (p1 - targetCenter).sqrMagnitude < (p2 - targetCenter).sqrMagnitude ? p1 : p2;
+                    ProbeHitPoint(p1, p2, hitPoint, other);
+                }
+                else
+                {
+                    hitPoint = other.ClosestPoint(hitPart.bounds.center);
+                    ProbeHitPoint(hitPart.bounds.center, hitPoint, hitPoint, other);
+                }
+            }
+
             // 命中探针：OnHit 触发前记录
             ProbeTrigger(other, "HIT targetRoot=" + targetRoot.name + " damage=" + damage);
 
@@ -334,18 +401,27 @@ namespace Script.Base.Hitbox
                 OnHit.Invoke(attacker, currentBattleAttribute, targetRoot, damage);
             }
 
-            Debug.Log($"[HitboxController] 命中目标: {targetRoot.name}, 伤害: {damage}", this);
+            // 触发带接触点的命中事件
+            if (OnHitAtPoint != null)
+            {
+                OnHitAtPoint.Invoke(attacker, currentBattleAttribute, targetRoot, damage, hitPoint);
+            }
+
+            Debug.Log($"[HitboxController] 命中目标: {targetRoot.name}, 伤害: {damage}, 接触点: {hitPoint}", this);
         }
 
         /// <summary>
-        /// 命中链路探针（临时）：记录 OnChildTrigger 触发情况到 Temp/hit_chain_log.txt。
+        /// 命中链路探针（临时）：记录 OnChildTrigger 触发情况到 ProbeLogs/hit_chain_log.txt。
         /// 区分"hitbox 没碰到玩家"（无 ENTER）vs"碰到了但被过滤/无伤害"（有 ENTER 无 HIT）。
         /// </summary>
         private void ProbeTrigger(Collider other, string tag)
         {
             try
             {
-                string dir = System.IO.Path.Combine(System.IO.Directory.GetParent(Application.dataPath).FullName, "Temp");
+                // ⚠ 原来写 Temp/：Unity 会清空自己的临时目录，证据每开一次编辑器就丢一次
+                //（2026-10-15 排查时 hit_chain_log.txt 就是这样丢的）。改到 ProbeLogs/。
+                string dir = System.IO.Path.Combine(System.IO.Directory.GetParent(Application.dataPath).FullName, "ProbeLogs");
+                System.IO.Directory.CreateDirectory(dir);
                 string path = System.IO.Path.Combine(dir, "hit_chain_log.txt");
                 string line = "t=" + Time.time.ToString("0.000")
                     + " " + tag
@@ -355,6 +431,156 @@ namespace Script.Base.Hitbox
                     + " hitboxPos=" + transform.position.ToString("0.00")
                     + " otherPos=" + other.transform.position.ToString("0.00");
                 System.IO.File.AppendAllText(path, line + System.Environment.NewLine);
+            }
+            catch (System.Exception) { }
+        }
+
+        /// <summary>
+        /// 胶囊碰撞体的两个半球端点（世界坐标）。direction: 0=X, 1=Y, 2=Z。
+        /// </summary>
+        private static void GetCapsuleEndpoints(CapsuleCollider cap, out Vector3 p1, out Vector3 p2)
+        {
+            Vector3 axis = cap.direction == 0 ? Vector3.right : cap.direction == 1 ? Vector3.up : Vector3.forward;
+            float half = Mathf.Max(cap.height * 0.5f - cap.radius, 0f);
+            p1 = cap.transform.TransformPoint(cap.center + axis * half);
+            p2 = cap.transform.TransformPoint(cap.center - axis * half);
+        }
+
+        /// <summary>
+        /// 命中特效接触点探针（临时）：记录武器/目标最近点对与最终 hitPoint，校准特效位置。
+        /// </summary>
+        private void ProbeHitPoint(Vector3 pOnWeapon, Vector3 pOnTarget, Vector3 hitPoint, Collider other)
+        {
+            try
+            {
+                string rootDir = System.IO.Directory.GetParent(Application.dataPath).FullName;
+                string dir = System.IO.Path.Combine(rootDir, "ProbeLogs");
+                System.IO.Directory.CreateDirectory(dir);
+                string path = System.IO.Path.Combine(dir, "hitvfx_probe_log.txt");
+                string line = "t=" + Time.time.ToString("0.000")
+                    + " target=" + other.name
+                    + " pOnWeapon=" + pOnWeapon.ToString("0.00")
+                    + " pOnTarget=" + pOnTarget.ToString("0.00")
+                    + " hitPoint=" + hitPoint.ToString("0.00");
+                System.IO.File.AppendAllText(path, line + System.Environment.NewLine);
+            }
+            catch (System.Exception) { }
+        }
+
+        /// <summary>是否攻击 clip（供探针/安全网共用）。原过滤漏了 Whirlwind 与 Execution2。</summary>
+        private static bool IsAttackClip(string n)
+        {
+            if (string.IsNullOrEmpty(n)) return false;
+            return n.Contains("Attack") || n.Contains("FocusEnergy") || n.Contains("Spike")
+                || n.Contains("Sweep") || n.Contains("Whirl") || n.Contains("Execution")
+                || n.Contains("Counter");
+        }
+
+        /// <summary>
+        /// 安全网：只在确有碰撞体处于启用态时才关闭（避免每次状态切换都刷日志）。
+        /// 由 BossAIController 在"离开带伤害帧的攻击状态"时调用——伤害帧是动画事件开关的，
+        /// 一旦状态提前切走（受击打断 / 过渡吞事件 / 事件时间晚于状态时长），
+        /// 攻击盒会残留到慢步/待机里，表现为"走路也能打到人"。
+        /// </summary>
+        public bool ForceDisableIfEnabled()
+        {
+            if (!AnyColliderEnabled()) return false;
+            DisableHitbox();
+            return true;
+        }
+
+        /// <summary>是否有任一 hitbox 碰撞体处于启用态（= 伤害帧正开着）。</summary>
+        private bool AnyColliderEnabled()
+        {
+            if (cachedColliders == null) return false;
+            for (int i = 0; i < cachedColliders.Count; i++)
+                if (cachedColliders[i] != null && cachedColliders[i].enabled) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// 刀刃体积标定探针：用 Physics.OverlapCapsule 精确判定「刀刃胶囊（含半径）是否压到玩家 Hurtbox」，
+        /// 并记录胶囊两端世界坐标 / 世界半径 / 是否命中玩家。写入 ProbeLogs/blade_volume_log.txt。
+        /// 用途：①校准伤害帧时序（刀刃还没落下来窗口就关了 → 把 OnDamageStart 往后挪）；
+        ///       ②判断刀身碰撞箱尺寸/位置是否需要调整。旧轨迹探针只记 pivot，做不到这两件事。
+        /// </summary>
+        /// <param name="arcMode">true = 弧线模式（整个攻击状态都采，写 blade_arc_log.txt）；
+        /// false = 伤害窗口模式（只在攻击盒开着时采，写 blade_volume_log.txt）</param>
+        private void ProbeBladeVolume(Animator anim, bool arcMode = false)
+        {
+            try
+            {
+                var player = GameObject.FindGameObjectWithTag("Player");
+                if (player == null) return;
+
+                string stateName = "?";
+                float norm = 0f;
+                if (anim != null)
+                {
+                    norm = anim.GetCurrentAnimatorStateInfo(0).normalizedTime;
+                    foreach (var cl in anim.GetCurrentAnimatorClipInfo(0)) { stateName = cl.clip.name; break; }
+                }
+
+                // 玩家 Hurtbox 胶囊（世界坐标 + 世界半径）写进同一行，
+                // 后续分析不必再跨日志按时间对齐（2026-10-15 排查时为此多花了一轮）。
+                string playerHb = " playerHb=?";
+                foreach (var pc in player.GetComponentsInChildren<Collider>(true))
+                {
+                    if (pc == null || pc.gameObject.layer != hurtBoxLayerIndex) continue;
+                    var pcap = pc as CapsuleCollider;
+                    if (pcap == null || !pcap.enabled) continue;
+                    Vector3 q1, q2;
+                    GetCapsuleEndpoints(pcap, out q1, out q2);
+                    Vector3 pls = pcap.transform.lossyScale;
+                    float pr = pcap.radius * Mathf.Max(Mathf.Abs(pls.x), Mathf.Max(Mathf.Abs(pls.y), Mathf.Abs(pls.z)));
+                    playerHb = " playerHb1=" + q1.ToString("0.00")
+                             + " playerHb2=" + q2.ToString("0.00")
+                             + " playerHbR=" + pr.ToString("0.000");
+                    break;
+                }
+
+                string line = "t=" + Time.time.ToString("0.000")
+                    + " state=" + stateName
+                    + " norm=" + norm.ToString("0.000")
+                    + " bossPos=" + transform.root.position.ToString("0.00")
+                    + " bossFwd=" + transform.root.forward.ToString("0.00")
+                    + playerHb;
+
+                foreach (var collider in cachedColliders)
+                {
+                    if (collider == null || !collider.enabled) continue;
+                    var cap = collider as CapsuleCollider;
+                    if (cap == null) continue;
+                    Vector3 p1, p2;
+                    GetCapsuleEndpoints(cap, out p1, out p2);
+                    Vector3 ls = cap.transform.lossyScale;
+                    float r = cap.radius * Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z)));
+
+                    int nPlayer = 0, nOther = 0;
+                    var hits = Physics.OverlapCapsule(p1, p2, r, 1 << hurtBoxLayerIndex, QueryTriggerInteraction.Collide);
+                    foreach (var h in hits)
+                    {
+                        if (h == null) continue;
+                        // ⚠ 原来用 h.transform.root == player：玩家 Hurtbox 的层级根并不是被打了
+                        // "Player" Tag 的那个物体 → touchPlayer 恒为 0（2026-10-15 实测踩到）。
+                        // 改成"是否在玩家层级之下"。
+                        bool isPlayer = (h.transform == player.transform) || h.transform.IsChildOf(player.transform);
+                        if (isPlayer) nPlayer++;
+                        else nOther++;
+                    }
+
+                    line += " | " + collider.name
+                          + " p1=" + p1.ToString("0.00")
+                          + " p2=" + p2.ToString("0.00")
+                          + " r=" + r.ToString("0.000")
+                          + " touchPlayer=" + nPlayer
+                          + " touchOtherHurtbox=" + nOther;
+                }
+
+                string dir = System.IO.Path.Combine(System.IO.Directory.GetParent(Application.dataPath).FullName, "ProbeLogs");
+                System.IO.Directory.CreateDirectory(dir);
+                string file = arcMode ? "blade_arc_log.txt" : "blade_volume_log.txt";
+                System.IO.File.AppendAllText(System.IO.Path.Combine(dir, file), line + System.Environment.NewLine);
             }
             catch (System.Exception) { }
         }
@@ -398,6 +624,7 @@ namespace Script.Base.Hitbox
         /// </summary>
         private void OnDrawGizmos()
         {
+            if (!debugShowHitboxVisuals) return;
             DrawHitboxGizmos();
         }
 
@@ -406,6 +633,7 @@ namespace Script.Base.Hitbox
         /// </summary>
         private void OnDrawGizmosSelected()
         {
+            if (!debugShowHitboxVisuals) return;
             DrawHitboxGizmos();
         }
 
@@ -484,6 +712,7 @@ namespace Script.Base.Hitbox
         private void OnGUI()
         {
             if (!Application.isPlaying) return;
+            if (!debugShowHitboxVisuals) return;
             if (cachedColliders == null || cachedColliders.Count == 0) return;
             if (Camera.main == null) return;
             try

@@ -3,8 +3,9 @@ using UnityEngine;
 /// <summary>
 /// 回身攻击派生控制器：突刺(Attack11)结束后，判断玩家是否在 BOSS 身后，
 /// 是则派生回身斩(Execution2)，否则正常收尾回慢步。
-/// 同时为回身斩的前冲段附加额外直冲位移（回身斩动画自带前冲较短，
-/// 需要对齐普通突刺的攻击距离）。
+/// 2026-10-21 用户口径：回身斩【原地】做——本组件不再附加任何直冲位移
+/// （旧版附加前冲沿"进入回身斩时的朝向"，而玩家恰好在背后 ⇒ 反而把 BOSS 推离玩家、打不到）。
+/// 原地朝向由 BossAIController 的「回身斩原地化」+ 攻击期强瞄负责。
 /// 命名预留：以后其它招式后派生回身斩、或新增回身动作，可在此扩展。
 /// </summary>
 public class IfSlashBackAfterAttack : MonoBehaviour
@@ -15,8 +16,12 @@ public class IfSlashBackAfterAttack : MonoBehaviour
     [Tooltip("有效身后判定距离上限（米）：玩家在身后且在此距离内才派生回身斩，防止远处误判")]
     [SerializeField] private float behindMaxDistance = 4f;
 
-    [Header("回身斩位移增强")]
-    [Tooltip("进入回身斩后，沿进入时朝向额外附加的直冲距离（米），用于对齐普通突刺的攻击距离")]
+    [Header("回身斩位移增强（2026-10-21 默认关闭）")]
+    [Tooltip("开启后才追加「回身斩附加直冲」。默认关闭：用户口径＝突刺结束后满足回身斩条件时【原地】回身斩，" +
+             "任何附加位移都会把 BOSS 推离身后的玩家（附加前冲沿「进入回身斩时的朝向」，而玩家恰好在背后）⇒ 反而打不到。" +
+             "关掉即完全不动，朝向由 BossAIController 的攻击期强瞄（turnBackAimTurnSpeed）负责。配置位置：本组件 Inspector")]
+    [SerializeField] private bool enableExtraLunge;
+    [Tooltip("进入回身斩后，沿进入时朝向额外附加的直冲距离（米）。仅在 enableExtraLunge 勾选时生效")]
     [SerializeField] private float extraLungeDistance = 0.8f;
     [Tooltip("附加位移的生效区间：回身斩动画归一化时间起")]
     [SerializeField] private float lungeStartNormalized = 0.5086f;
@@ -132,6 +137,15 @@ public class IfSlashBackAfterAttack : MonoBehaviour
     private void HandleExtraLunge()
     {
         if (animator == null) return;
+
+        // 2026-10-21 用户口径：回身斩一律原地（默认关闭附加前冲）。
+        // 附加前冲方向 = 进入回身斩时的朝向 = 突刺穿过后背对玩家的方向，
+        // 会把 BOSS 从身后玩家那里推开 0.8m+，正是"打不到"的来源之一。
+        if (!enableExtraLunge)
+        {
+            isLunging = false;
+            return;
+        }
 
         var stateInfo = animator.GetCurrentAnimatorStateInfo(0);
 

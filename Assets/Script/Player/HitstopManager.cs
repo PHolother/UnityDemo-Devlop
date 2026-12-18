@@ -77,6 +77,19 @@ public class HitstopManager : MonoBehaviour
     /// </summary>
     public bool IsFrozen => isActive;
 
+    /// <summary>
+    /// 3C 测试模式（Debug3CTestMode）用：立即结束卡肉并把动画速度还原（幂等）。
+    /// 必须在禁用本组件之前调用——否则 Update 不再跑，卡肉永远不会结束，
+    /// 被冻结的 Animator.speed 会永久停在 0（表现为动画卡死、hitbox 残留）。
+    /// </summary>
+    public void CancelAndRestore()
+    {
+        if (!isActive) return;
+        RestoreAnimators();
+        isActive = false;
+        timer = 0f;
+    }
+
     private void FreezeAnimators()
     {
         if (frozenAnimators == null) return;

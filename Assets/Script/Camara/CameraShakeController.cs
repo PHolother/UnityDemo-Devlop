@@ -14,7 +14,7 @@ public class CameraShakeController : MonoBehaviour
     [SerializeField] private float shakeDuration = 0.25f;
 
     [Tooltip("摇晃幅度（偏移量，单位：米）")]
-    [SerializeField] private float shakeIntensity = 0.15f;
+    [SerializeField] private float shakeIntensity = 0.75f;
 
     [Tooltip("摇晃频率（噪声采样速度）")]
     [SerializeField] private float shakeFrequency = 30f;
@@ -24,6 +24,8 @@ public class CameraShakeController : MonoBehaviour
 
     private CinemachineFreeLook freeLook;
     private CinemachineComposer[] composers;
+    private PlayerCameraFollow cameraFollow;
+    private PlayerCameraAimTarget aimTarget;
 
     private Vector3[] baseOffsets;
 
@@ -42,6 +44,17 @@ public class CameraShakeController : MonoBehaviour
 
         if (freeLook != null)
         {
+            // 基准偏移统一由 PlayerCameraFollow 建立（3C 重构后注视高度已移交瞄准点，
+            // 基准应为 0）。优先读它，避免"场景序列化值 / 每帧硬写 / Shake 缓存"三方不一致。
+            cameraFollow = GetComponent<PlayerCameraFollow>();
+            if (cameraFollow == null)
+                cameraFollow = FindObjectOfType<PlayerCameraFollow>();
+            aimTarget = cameraFollow != null ? cameraFollow.AimTarget : null;
+            if (aimTarget == null)
+                aimTarget = FindObjectOfType<PlayerCameraAimTarget>();
+
+            Vector3 baseOffset = cameraFollow != null ? cameraFollow.BaseComposerOffset : Vector3.zero;
+
             composers = new CinemachineComposer[3];
             baseOffsets = new Vector3[3];
             for (int i = 0; i < 3; i++)
@@ -51,7 +64,10 @@ public class CameraShakeController : MonoBehaviour
                 {
                     composers[i] = rig.GetCinemachineComponent<CinemachineComposer>();
                     if (composers[i] != null)
-                        baseOffsets[i] = composers[i].m_TrackedObjectOffset; // Awake 缓存=干净基准
+                    {
+                        baseOffsets[i] = baseOffset;
+                        composers[i].m_TrackedObjectOffset = baseOffset; // 写回一致，清掉场景旧值(0,1.8,0)
+                    }
                 }
             }
         }
@@ -84,7 +100,23 @@ public class CameraShakeController : MonoBehaviour
 
     private void Update()
     {
-        if (composers == null || shakeTimer >= currentDuration) return;
+        if (composers == null) return;
+
+        // 震动结束必须复位瞄准点注入偏移，否则命中后视角会一直偏着
+        // （历史坑：旧实现震动结束时直接 return，Composer offset 残留最后一份噪声）。
+        // Composer 一并写回基准值，保持"基准 + 噪声"语义的单一来源。
+        if (shakeTimer >= currentDuration)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                if (composers[i] != null)
+                    composers[i].m_TrackedObjectOffset = baseOffsets[i];
+            }
+            EnsureAimTarget();
+            if (aimTarget != null)
+                aimTarget.ShakeLocalOffset = Vector2.zero;
+            return;
+        }
 
         shakeTimer += Time.unscaledDeltaTime;
         float progress = Mathf.Clamp01(shakeTimer / currentDuration);
@@ -97,11 +129,41 @@ public class CameraShakeController : MonoBehaviour
 
         Vector3 shakeOffset = new Vector3(noiseX * amplitude, noiseY * amplitude * 0.4f, 0f);
 
-        // 震动渲染：基准 offset（Awake 时缓存的干净值，Y 轴动态不影响它）+ Perlin 噪声
+        // 【单一注入路径】震动只经瞄准点施加，Composer 恒为基准值。
+        // 为什么不再震 Composer：
+        //   ① 两条路径（Composer.m_TrackedObjectOffset 与瞄准点）作用于同一个注视点，
+        //      叠加会让角幅度约翻倍；
+        //   ② m_TrackedObjectOffset 是【LookAt 目标的旋转空间】（CinemachineComposer 内
+        //      pos += LookAtTargetRotation * m_TrackedObjectOffset）。旧 LookAt 是 Proxy
+        //      （根物体、单位旋转）= 世界系；新 LookAt 是玩家子物体 = 玩家系，水平噪声会
+        //      变成"沿角色左右"，角色侧对相机时甚至变成沿视线纵深抖动。
+        //   瞄准点路径用相机的 right/up 构造世界偏移，方向恒为画面右/上，不受上述影响。
         for (int i = 0; i < 3; i++)
         {
             if (composers[i] != null)
-                composers[i].m_TrackedObjectOffset = baseOffsets[i] + shakeOffset;
+                composers[i].m_TrackedObjectOffset = baseOffsets[i];
         }
+
+        EnsureAimTarget();
+        if (aimTarget != null)
+            aimTarget.ShakeLocalOffset = new Vector2(shakeOffset.x, shakeOffset.y);
+    }
+
+    /// <summary>
+    /// 惰性解析瞄准点：它由 PlayerCameraFollow.Start 运行时创建，而两个脚本挂在同一个
+    /// GameObject、Start 顺序未定义——若本组件 Start 先跑就会拿到 null。
+    /// 每帧补一次解析（成功一次后不再进分支），避免震屏注入整局失效。
+    /// </summary>
+    private void EnsureAimTarget()
+    {
+        if (aimTarget != null) return;
+        if (cameraFollow == null)
+        {
+            cameraFollow = GetComponent<PlayerCameraFollow>();
+            if (cameraFollow == null) cameraFollow = FindObjectOfType<PlayerCameraFollow>();
+        }
+        aimTarget = cameraFollow != null ? cameraFollow.AimTarget : null;
+        if (aimTarget == null)
+            aimTarget = FindObjectOfType<PlayerCameraAimTarget>();
     }
 }

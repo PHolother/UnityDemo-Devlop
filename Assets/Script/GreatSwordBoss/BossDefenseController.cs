@@ -24,6 +24,12 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
     [Tooltip("放下防御后转身朝向玩家的速度")]
     [SerializeField] private float turnToPlayerSpeed = 9f;
 
+    [Header("破防（技能/大招直破防御）")]
+    [Tooltip("破防那一击是否照常被盾接住（免伤）。默认 关 = 破防这一下穿过盾吃伤害——" +
+             "「直接破防」的语义就是这个技能把盾打开了，本击不该再被免伤；" +
+             "开关只影响那一击，掉血后照常走破防收盾，不额外触发「背面被击」的放盾转身")]
+    [SerializeField] private bool breakHitStillBlocked = false;
+
     [Header("第3次格挡破防演出")]
     [Tooltip("Defense_Hit 中'剑下沉到底'的时刻（秒），此刻触发顿帧+反击；实测 RightHandT.y 最低点 0.25s")]
     [SerializeField] private float swordDropDelay = 0.25f;
@@ -38,6 +44,7 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
 
     private Animator animator;
     private Health bossHealth;
+    private BossAIController bossAI;   // 攻击期转向锁查询用（懒取）
     private Transform player;
 
     private int doDefenseHash;
@@ -54,6 +61,7 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
     private float loopTimer;
     private Coroutine finalGuardRoutine;
     private bool hitStopActive;    // 顿帧已开始（timeScale 已改），交给协程自己恢复
+    private float preHitStopTimeScale = 1f; // 进入顿帧前的 timeScale（恢复记录值，不写死 1——可能被失衡慢放等其他系统压低）
     private bool isTurningToPlayer;
 
     // 演示状态机
@@ -92,8 +100,8 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
         {
             bossHealth.OnHealthChanged.RemoveListener(OnHealthChanged);
         }
-        // 兜底：销毁时若顿帧进行中，恢复全局时间
-        if (hitStopActive) Time.timeScale = 1f;
+        // 兜底：销毁时若顿帧进行中，恢复全局时间（还原记录值而非写死 1）
+        if (hitStopActive) Time.timeScale = preHitStopTimeScale;
     }
 
     private void Update()
@@ -150,6 +158,15 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
         if (!IsInDefenseState()) return false;
         if (IsPlayerBehindBoss()) return false; // 背面防不住：正常扣血，由 OnHealthChanged 触发放盾转身
 
+        // 破防这一击（技能冲击力 > 强韧度，BossAIController.InterruptForHit 已调 BreakDefense 打了标记）：
+        // 盾已经被打开 ⇒ 默认不再免伤（用户 2026-10-22：技能打在防御上是「直接破防」）。
+        // 也不走格挡表现/计数——破防反应由 Defense_Broken 承担。
+        if (!breakHitStillBlocked && IsBreakEventFresh()) return false;
+
+        // 本次命中被举盾接住：打标记给 CombatHandler 消费——它据此播「金属格挡」而不是「呲」，
+        // 否则玩家砍在盾上会同时听到切入声 + 格挡声（听起来像砍穿了）
+        defendEventTime = Time.time;
+
         // 正面格挡成功：完全免伤
         frontHitCount++;
         loopTimer = 0f; // 成功格挡刷新防御窗口：防御成功就要继续防御，超时从最近一次格挡重新计
@@ -165,6 +182,20 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
         return true;
     }
 
+    // ===== 格挡事件标记（供 CombatHandler 分音用）=====
+    private float defendEventTime = -999f;
+
+    /// <summary>
+    /// 消费「刚刚被举盾接住」这一事件：CombatHandler 在 ApplyDamage 之后调用一次。
+    /// 只认当前帧/上一帧内发生的防御（同一帧内 TakeDamage → 读标记），过期自动忽略。
+    /// </summary>
+    public bool ConsumeDefendEvent()
+    {
+        bool hit = Time.time - defendEventTime <= 0.05f;
+        defendEventTime = -999f;
+        return hit;
+    }
+
     /// <summary>
     /// 正常扣血路径的反应（背面普攻命中）：
     /// 防御没接住 → 立刻放下防御（doDefenseEnd）并转身朝向玩家。
@@ -173,6 +204,9 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
     {
         if (delta >= 0) return;           // 只处理掉血
         if (!IsInDefenseState()) return;  // 非防御态不反应
+        // 破防那一击的掉血：收盾反应已经由 BreakDefense（Defense_Broken）自己接管，
+        // 这里再发 doDefenseEnd 会两个触发器叠在同一帧（动画抢态）
+        if (IsBreakEventFresh()) return;
 
         Debug.Log("[BossDefenseController] 背面被命中，防御未接住 → 放下防御并转身朝向玩家");
         LowerGuardAndTurn();
@@ -194,6 +228,11 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
     /// </summary>
     private void TurnToPlayer()
     {
+        // 攻击期转向锁（红线：抬手即承诺）：防御反击（CounterAttack）等带伤害帧的攻击态内不许再转。
+        // 注意：防御举盾态（Defense_Start/Loop）不在攻击态清单里，照常转身瞄准——那是可预读的姿势。
+        if (bossAI == null) bossAI = GetComponent<BossAIController>();
+        if (bossAI != null && bossAI.IsAttackYawLocked) { isTurningToPlayer = false; return; }
+
         if (player == null) { isTurningToPlayer = false; return; }
 
         Vector3 direction = player.position - transform.position;
@@ -212,13 +251,36 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
 
     /// <summary>
     /// 预留接口：玩家技能/大招命中时调用，立即破盾。
-    /// 玩家技能尚未制作，暂无调用方。
+    /// 2026-10-22 起由 <see cref="BossAIController.InterruptForHit"/> 的破防分支调用（冲击力 > 强韧度且防御中）。
+    /// 破防这一下的**声音**由 CombatHandler 读 <see cref="ConsumeBreakEvent"/> 分配：播破防音（有素材时），
+    /// 而不是格挡音——技能打在盾上是直接破防，播格挡音是错的。
     /// </summary>
     public void BreakDefense()
     {
         if (animator == null) return;
         if (!IsInDefenseState()) return;
+        breakEventTime = Time.time;   // 打标记：同一次命中的声音改判定（CombatHandler 消费）
         animator.SetTrigger(breakDefenseHash);
+    }
+
+    // ===== 破防事件标记（供 CombatHandler 分音用）=====
+    private float breakEventTime = -999f;
+
+    /// <summary>
+    /// 消费「刚刚被破防」这一事件（与 <see cref="ConsumeDefendEvent"/> 同一套窗口/消费语义）：
+    /// 破防那一下应该播破防音、**不播格挡音**；工程里没有破防素材时就是静音。
+    /// </summary>
+    public bool ConsumeBreakEvent()
+    {
+        bool hit = IsBreakEventFresh();
+        breakEventTime = -999f;
+        return hit;
+    }
+
+    /// <summary>破防标记是否新鲜（同一帧/上一帧内）。只读，不消费——TryDefend 判免伤时用。</summary>
+    private bool IsBreakEventFresh()
+    {
+        return breakEventTime > 0f && Time.time - breakEventTime <= 0.05f;
     }
 
     /// <summary>
@@ -263,7 +325,11 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
         animator.SetTrigger(doDefenseEndHash);
     }
 
-    private bool IsInDefenseState()
+    /// <summary>
+    /// 是否处于防御态（Defense_Loop/Defense_Hit）。
+    /// 打断系统（BossAIController.InterruptForHit 破防分支）也读这个判定。
+    /// </summary>
+    public bool IsInDefenseState()
     {
         if (animator == null) return false;
         var st = animator.GetCurrentAnimatorStateInfo(0);
@@ -304,20 +370,23 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
 
         // 顿帧：全局缓速，让玩家看清"防住了→即将反击"
         hitStopActive = true;
+        preHitStopTimeScale = Time.timeScale; // 记录进入顿帧前的值（CancelFinalGuard/协程收尾恢复它）
         Time.timeScale = hitStopTimeScale;
         // 同时刻截断 Defense_Hit（只播了下沉段），0.25s 混合进反击（在缓速中过渡）
         animator.SetTrigger(doCounterAttackHash);
 
         // 真实时间计时恢复
         yield return new WaitForSecondsRealtime(hitStopDuration);
-        Time.timeScale = 1f;
+        Time.timeScale = preHitStopTimeScale;
         hitStopActive = false;
         finalGuardRoutine = null;
     }
 
     /// <summary>
     /// 恢复全局时间缩放（防御流程被打断时调用，防止 timeScale 泄漏）。
-    /// 顿帧已开始则不动（协程会自己恢复），只取消尚未进入顿帧的等待协程。
+    /// 顿帧已开始：协程已被停、没人替它恢复 → 这里恢复"进入顿帧前记录的值"
+    /// （原实现此处什么都不做，全局卡 0.1 慢放的根源）；
+    /// 未进入顿帧：timeScale 未被本系统改过，不动（避免踩失衡慢放等其他系统）。
     /// </summary>
     private void CancelFinalGuard()
     {
@@ -326,9 +395,10 @@ public class BossDefenseController : MonoBehaviour, Script.Base.Interface.Battle
             StopCoroutine(finalGuardRoutine);
             finalGuardRoutine = null;
         }
-        if (!hitStopActive)
+        if (hitStopActive)
         {
-            Time.timeScale = 1f;
+            Time.timeScale = preHitStopTimeScale;
+            hitStopActive = false;
         }
     }
 

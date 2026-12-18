@@ -27,10 +27,10 @@ namespace Script.Base.Hitbox
         /// </summary>
         private void OnTriggerEnter(Collider other)
         {
-            // 如果父控制器存在，调用其处理方法
+            // 如果父控制器存在，调用其处理方法（附带自身碰撞体，供计算接触点）
             if (parentController != null)
             {
-                parentController.OnChildTrigger(other);
+                parentController.OnChildTrigger(other, gameObject.GetComponent<Collider>());
             }
         }
     }

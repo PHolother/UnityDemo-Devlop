@@ -10,6 +10,7 @@ public interface IMovementProvider
     // 锁为或：任一锁激活 → 不能移动；恢复为与：必须所有锁都解除才可移动。
     void SetAttackLock(bool locked);
     void SetHurtLock(bool locked);
+    void SetGuardLock(bool locked); // 格挡/破防锁（PlayerGuardController 第三把独立锁，勿复用攻击锁）
     
     // 输入检测
     bool IfMove();
@@ -19,6 +20,7 @@ public interface IMovementProvider
     float GetCurrentSpeed();
     float GetSprintSpeed();
     void SetSprintState(bool sprint);
+    void ResetMoveSpeed(); // 清零残留移动速度（突刺起手防 Speed 参数残留触发移动过渡）
     
     // 旋转
     float GetRotateSpeed();
@@ -26,4 +28,5 @@ public interface IMovementProvider
     // 预输入攻击转向
     void EnableBuffedRotate();// 攻击开始时调用，允许本次攻击转向
     void DisableBuffedRotate();// 攻击结束时调用，禁止转向
+    void CancelAttackRotate();// 攻击转向由外部接管时调用（如突刺 104f 事件瞄准）：一次性攻击转向全程不再介入
 }

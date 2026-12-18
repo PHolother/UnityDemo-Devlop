@@ -32,12 +32,12 @@ namespace Script.Config
             byte[] bytes;
             try
             {
-                bytes = File.ReadAllBytes(path);
+                bytes = ReadAllBytesShared(path);
             }
             catch (IOException ex)
             {
-                // 文件被 Excel 等程序占用时的友好提示（不抛异常中断游戏）
-                Debug.LogWarning($"[XlsxConfigLoader] 读取失败：{fileName} 可能正被 Excel 打开占用（请先关闭 Excel 再刷新）。\n{ex.Message}");
+                // 文件被其它程序独占时的友好提示（不抛异常中断游戏）
+                Debug.LogWarning($"[XlsxConfigLoader] 读取失败：{fileName} 正被其它程序独占（Excel/WPS 正在写盘？）。\n{ex.Message}");
                 return null;
             }
 
@@ -287,6 +287,101 @@ namespace Script.Config
         {
             string root = Directory.GetParent(Application.dataPath).FullName;
             return Path.Combine(root, "Config", fileName);
+        }
+
+        /// <summary>
+        /// 预检配表是否可读（供编辑器菜单在刷新前给出明确提示，避免"点了没反应"）。
+        /// 成功返回 true；失败返回 false 并给出原因。
+        /// </summary>
+        public static bool CanRead(string fileName, out string error)
+        {
+            error = null;
+            string path = GetConfigPath(fileName);
+            if (!File.Exists(path))
+            {
+                error = $"文件不存在：{path}";
+                return false;
+            }
+            try
+            {
+                var data = ReadAllBytesShared(path);
+                if (data == null || data.Length == 0) { error = "文件为空或无法读取"; return false; }
+                return true;
+            }
+            catch (IOException ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 返回 xlsx 内所有 Sheet 名（按工作簿顺序）。读不到返回空列表。
+        /// 供调用方按文件实际内容决定要读哪些 Sheet，避免对不存在的 Sheet 反复告警。
+        /// </summary>
+        public static List<string> GetSheetNames(string fileName)
+        {
+            var names = new List<string>();
+            string path = GetConfigPath(fileName);
+            if (!File.Exists(path)) return names;
+
+            byte[] bytes;
+            try { bytes = ReadAllBytesShared(path); }
+            catch (IOException) { return names; }
+
+            try
+            {
+                using (var ms = new MemoryStream(bytes))
+                using (var zip = new ZipArchive(ms, ZipArchiveMode.Read))
+                {
+                    var entry = zip.GetEntry("xl/workbook.xml");
+                    if (entry == null) return names;
+                    using (var reader = XmlReader.Create(entry.Open()))
+                    {
+                        while (reader.Read())
+                        {
+                            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "sheet")
+                            {
+                                string n = reader.GetAttribute("name");
+                                if (!string.IsNullOrEmpty(n)) names.Add(n);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (System.Exception) { /* 非标准 xlsx：当作没有 Sheet */ }
+            return names;
+        }
+
+        /// <summary>
+        /// 读取文件全部字节。与 File.ReadAllBytes 不同，这里以 FileShare.ReadWrite 打开：
+        /// Excel / WPS 保存后仍常以「允许读写共享」的方式占用 xlsx，而 File.ReadAllBytes 只用
+        /// FileShare.Read，会因此抛 IOException —— 表现就是"在表格里改完、点刷新却没效果"。
+        /// 允许共享读写后，表格开着也能刷新；瞬时独占（正在写盘/杀毒扫描）时重试几次。
+        /// </summary>
+        private static byte[] ReadAllBytesShared(string path)
+        {
+            const int attempts = 4;
+            IOException last = null;
+            for (int i = 0; i < attempts; i++)
+            {
+                try
+                {
+                    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                               FileShare.ReadWrite | FileShare.Delete))
+                    using (var ms = new MemoryStream())
+                    {
+                        fs.CopyTo(ms);
+                        return ms.ToArray();
+                    }
+                }
+                catch (IOException ex)
+                {
+                    last = ex;
+                    System.Threading.Thread.Sleep(120); // 等待写盘结束再重试
+                }
+            }
+            throw last ?? new IOException("读取文件失败：" + path);
         }
 
         // ---- 便捷 API（与 CsvConfigLoader 对齐，供调用方少改代码）----

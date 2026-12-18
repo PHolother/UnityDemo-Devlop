@@ -4,7 +4,15 @@ using UnityEngine.InputSystem;
 /// <summary>
 /// 相机跟随代理 — 实现速度感知的水平位置滞后
 /// Proxy 仅在 XZ 平面滞后，Y 轴直接同步玩家高度
-/// FreeLook.Follow 和 LookAt 均设为此 GameObject
+///
+/// 【2026-10-11 3C 重构：位置与瞄准解耦】
+/// Follow = 本 Proxy；LookAt = PlayerCameraAimTarget（不再是本 Proxy）。
+/// 侧向偏移（offsetVec.x）不再由输入门控、也不直接推动 Proxy 位置，而是：
+///   1) 由玩家【真实水平速度】沿相机右轴的分量驱动（速度=0 时偏移必然归零——
+///      攻击/受击/硬直中角色不动 ⇒ 镜头不会因为按了 A/D 而偏，修复"以按键为准"）；
+///   2) 通过 AimOffsetWorld 交给瞄准点承担 —— 相机本体不横移、只转注视点，
+///      与终末地/魂系"相机钉在人物身上"的观感一致。
+/// 前后轴（offsetVec.y）语义不变，仍直接推动 Proxy 位置（后走时相机后撤）。
 /// </summary>
 public class CameraFollowProxy : MonoBehaviour
 {
@@ -76,6 +84,7 @@ public class CameraFollowProxy : MonoBehaviour
         float frameMove = Vector3.Distance(currentPlayerXZ, lastPlayerXZ);
         if (frameMove > teleportThreshold)
         {
+            smoothedBaseXZ = new Vector2(currentPlayerXZ.x, currentPlayerXZ.z); // 真实瞬移：平滑基准同步归位，别让它慢慢追
             SnapToPlayer();
             lastPlayerXZ = currentPlayerXZ;
             return;
@@ -86,7 +95,11 @@ public class CameraFollowProxy : MonoBehaviour
         // 玩家帧位移（低通平滑：消除地面碰撞/鼠标残余的高频分量，这是之前向后走抖动的根源之一）
         Vector3 rawDelta = currentPlayerXZ - Flatten(new Vector3(lastPlayerXZ.x, 0, lastPlayerXZ.z));
         float deltaAlpha = 1f - Mathf.Exp(-deltaSmooth * Time.deltaTime);
-        smoothedDelta = Vector2.Lerp(smoothedDelta, new Vector2(rawDelta.x, rawDelta.y), deltaAlpha);
+        // ★ 2026-10-12 修复「侧移时玩家左移→回正→左移」循环：rawDelta 的 y 分量恒为 0
+        //   （位置在上一行已被 Flatten 到 XZ 平面），旧代码把 rawDelta.y 当 Z 用
+        //   ⇒ playerDelta.z 恒 0 ⇒ 玩家朝世界 Z 方向移动时"测得的侧向速度"归零
+        //   ⇒ aimSideOffset 塌掉、玩家回正，朝 X 方向移动时又恢复 ⇒ 绕圈时每 180° 循环一次。
+        smoothedDelta = Vector2.Lerp(smoothedDelta, new Vector2(rawDelta.x, rawDelta.z), deltaAlpha);
         Vector3 playerDelta = new Vector3(smoothedDelta.x, 0, smoothedDelta.y);
 
         if (cameraTransform == null)
@@ -95,26 +108,22 @@ public class CameraFollowProxy : MonoBehaviour
             else return;
         }
 
-        // ===== 分轴传导模型 v4：2D 偏移向量 =====
-        // offsetVec 是相对相机朝向的 2D 偏移（X=侧向，Y=前后）。
-        // 世界偏移 = 相机右×侧向 + 相机后×前后。
-        //
-        // 前后轴（Y）：
+        // ===== 分轴传导模型 v5（2026-10-11：位置 / 瞄准解耦） =====
+        // 前后轴（Y）—— 仍由 Proxy 位置承担：
         //   - 后走：偏移增长（玩家在相机前，远离屏幕中心）到 offsetHoldMax
         //   - 前冲：偏移快速收缩到 0 → Proxy=player → 相机紧贴玩家 → 玩家比例不变
         //   - 停止：recenterSpeed 缓慢回正
-        // 侧向轴（X）：
-        //   - 按下 A/D（侧移输入）：S 曲线平滑建立（sideBuildTime 0.2s 抵达边缘），
-        //     方向与玩家移动方向相反（Proxy 偏移 = 玩家屏幕反向偏移）——
-        //     玩家向左走 → Proxy 向右偏 → 玩家显示在屏幕左侧 ✓
-        //   - 反向切换（A→D）：一次 S 曲线跨中心到对侧（sideCrossTime 0.3s）
-        //   - 未按 A/D（纯前进/后退/停止）：easeOut 回正（先快后慢，recenterTime）——
-        //     前进/后退不立刻清侧移，按比例依然远离屏幕（位移残值不参与判定，输入才是门控）
+        // 侧向轴 —— 改由【瞄准点】承担（不再推动 Proxy 位置）：
+        //   - 判定量 = 玩家真实侧向速度（见下方"侧向偏移：速度驱动"段），不是按键输入；
+        //   - 由 PlayerCameraAimTarget 施加到 LookAt，相机本体不横移（只转注视点）；
+        //   - sideOffsetOnProxy=true 可切回"侧移走 Proxy 位置"的旧模型做 A/B 对比。
         //
-        // 相机朝向变化时（取景修正/手动转视角），offsetVec 跟随旋转——
+        // 相机朝向变化时（取景修正/手动转视角），offsetVec.y 跟随旋转——
         // 保持"相对相机"的语义，否则相机一转偏移方向突变 = Proxy 跳变。
+        // 侧向偏移方向由 AimOffsetWorld 每帧现算（cameraRight × aimSideOffset），天然随动。
         Vector3 camRight = Flatten(cameraTransform.right).normalized;
         Vector3 camBack = Flatten(-cameraTransform.forward).normalized;
+        currentCamRight = camRight; // 供 AimOffsetWorld 使用（相机朝向变化时偏移方向随动）
 
         // 偏移向量跟随相机旋转（XZ 平面增量旋转）
         Vector3 camFwdNow = Flatten(cameraTransform.forward);
@@ -126,96 +135,149 @@ public class CameraFollowProxy : MonoBehaviour
         }
         lastCamFwd = camFwdNow;
 
-        float sideComponent = Vector3.Dot(playerDelta, camRight);   // 侧向分量（+右 -左）
         float fwdComponent = Vector3.Dot(playerDelta, -camBack);    // 前后分量（+前 -后）
 
-        // 侧移输入判定：用玩家实际按下的水平输入（A/D），而不是位移分量。
-        // 位移分量（smoothedDelta）是低通后的，侧移停下后残留左/右分量数帧，
-        // 此时按 W 前进会被误判为"侧移主导"→ 侧向偏移不清除 → 前进也偏左/右（本 BUG）。
-        // 输入方向是离散的：按了 A/D 才算侧移，只按 W/S 则侧向偏移立即清除。
-        Vector2 moveInput = moveAction != null && moveAction.action != null
-            ? moveAction.action.ReadValue<Vector2>()
-            : Vector2.zero;
-        bool sideInput = Mathf.Abs(moveInput.x) > moveDeadzone;
-        bool fwdInput = Mathf.Abs(moveInput.y) > moveDeadzone;
+        // 玩家真实水平速度（米/秒，低通后）。攻击/格挡/受击硬直期间 PlayerMove 不产生位移，
+        // 这里自然读到 0 —— 侧向偏移因此归零，无需任何"锁状态"开关。
+        playerPlanarSpeed = playerDelta.magnitude / Mathf.Max(Time.deltaTime, 1e-5f);
 
-        // 前后偏移：后走增长、前冲快速收缩、停止回正
-        if (fwdComponent < 0f) // 向相机方向移动（后走）
+        // 前后偏移：后走增长、前冲平滑收缩（SmoothDamp：后走积累的偏移切回前进时
+        // 不再以 10/s 线性猛拉清空——0.5→0 曾在 0.05s 内完成=镜头前后跳变）、停止缓慢回正
+        // ★ 2026-10-12 闪避门控（用户问题 2：闪避会让相机被甩开、几秒后才回正）：
+        //   闪避位移不参与偏移建模，已有偏移快速回收；跟随上限另行放宽（见下方 followCap）。
+        bool dodging = IsPlayerDodging;
+        // ★ 2026-10-17 修复「破防（体力耗尽被打穿格挡）后相机完全不动、人物自己向后退」：
+        //   破防击退 / 招架反应的位移是【脚本或动画强加】的，不是玩家「往后走」的意图。旧逻辑按后走处理
+        //   ⇒ offsetVec.y 一路建到 offsetHoldMax(0.6m)，而 Proxy = 玩家 + camBack*offset
+        //   ⇒ 相机被钉在原地（玩家退 0.7m、相机只退 0.1m）＝ 观感「视角完全不动、人物向后退」。
+        //   与闪避同一口径：硬控位移期间【冻结】前后偏移，让相机与玩家的强制位移 1:1 同步。
+        bool forcedMove = IsPlayerForcedDisplacement;
+        if (forcedMove)
+        {
+            // ★ 2026-10-17：破防击退 / 招架反应等【硬控强制位移】——既不建立偏移，也把已有偏移收掉，
+            //   让相机在这段强制位移里追上玩家。只冻结（不回收）不够：偏移若在破防前就存在
+            //   （例如刚往后走过），整段击退相机会停在原地。回收用连续位移，不做跳变。
+            // ★ 2026-10-22（MCP 实测）：击退只有 0.35m、持续 1.8s，2 m/s 的软收已经跟不上，
+            //   实测残留 dProxyPlayer 0.076m（≈ 玩家被多拉近 7cm）。改为上升沿直接归零 + 基础位置直钉玩家，
+            //   让强制位移段内 Proxy 与玩家严格 1:1；关掉本开关即回到 2 m/s 软收。
+            if (hardSnapOnForcedMove)
+            {
+                offsetVec = Vector2.zero;
+                proxySideWorld = 0f;
+                smoothedBaseXZ = new Vector2(currentPlayerXZ.x, currentPlayerXZ.z);
+            }
+            else
+            {
+                offsetVec.y = Mathf.MoveTowards(offsetVec.y, 0f, forcedOffsetRecoverSpeed * Time.deltaTime);
+            }
+        }
+        else if (dodging)
+        {
+            // ★ 2026-10-12 修正：闪避期间【冻结】前后偏移——既不建立也不回收。
+            //   上一版这里是"快速回收"，实测造成两个可见 BUG（用户报）：
+            //     ① 锁定时侧向闪避：偏移被清零 ⇒ 玩家屏位瞬间回中心 ⇒ 构图镜像把偏置从 −20.6° 甩到 +8.1°
+            //        ⇒ 相机 0.5s 内转 64°（峰值 272°/s）=「幅度巨大的惯性抖动」；
+            //     ② 未锁定时侧前方走→闪避：玩家先回屏幕中心、闪避结束再跳回原边界位置（≈0.5s）。
+            //   冻结后"闪避完全不影响构图"，而位移仍由下面的跟随（dodgeFollowSpeed）负责。
+        }
+        else if (fwdComponent < 0f) // 向相机方向移动（后走）
             offsetVec.y = Mathf.Min(offsetVec.y - fwdComponent, offsetHoldMax);
-        else if (isMoving) // 前冲/前进：快速收缩到 0（Proxy=player 紧贴，比例不变）
-            offsetVec.y = Mathf.MoveTowards(offsetVec.y, 0f, offsetShrinkSpeedMoving * Time.deltaTime);
+        else if (isMoving) // 前冲/前进：平滑收缩到 0（Proxy=player 紧贴，比例不变）
+            offsetVec.y = Mathf.SmoothDamp(offsetVec.y, 0f, ref offsetYVel, offsetYSmoothTime, Mathf.Infinity, Time.deltaTime);
         else // 停止：缓慢回正
             offsetVec.y = Mathf.MoveTowards(offsetVec.y, 0f, recenterSpeed * Time.deltaTime);
 
-        // 侧向偏移：仅按下 A/D 时建立（方向取反：Proxy 偏移 = 玩家屏幕反向偏移）；
-        // 未按 A/D 时（含前进/后退移动中）一律回正——
-        // 玩家按前进/后退时侧移偏移不立刻清除，而是按比例依然远离屏幕、
-        // 以与一般侧移一致的速度慢慢回正
-        // 实现：S 曲线时间插值（smoothstep）——起止零速、中间平滑加减速，
-        // 无匀速 MoveTowards 的速度阶跃（突进感来源）。每次目标变化重开运动段。
-        if (sideInput)
-        {
-            // 玩家向左走（输入 x<0）→ Proxy 向右偏（offsetVec.x>0）→ 玩家在屏幕左侧 ✓
-            float sideDir = moveInput.x > 0f ? -1f : 1f; // 玩家右走→偏移为负（玩家屏幕右偏）
-            float target = sideDir * maxSideOffset;
+        // ===== 侧向偏移：速度驱动（2026-10-11 重构，取代输入门控） =====
+        // 旧实现的判定量是 moveInput.x（按键输入）。攻击/格挡/受击硬直期间 PlayerMove.CanMove=false，
+        // 角色一毫米不动，但输入向量照样读到 A/D ⇒ 镜头照样偏（"以按键为准而非以人物为准"）。
+        // 现在判定量是玩家【真实水平速度】（由 playerDelta 导出，root motion 位移也计入）：
+        //   角色没动 ⇒ 速度 0 ⇒ 偏移必然指数归零，不需要任何额外锁状态。
+        // 近似的可逆一阶积分：
+        //   d(offset)/dt = (target(speed) - offset) / tau
+        //   其中 target = -lateralSpeed / maxStrafeSpeed * maxSideOffset
+        // 展开后即"按实际侧向速度成比例积累、松手按同一时间常数回收"，
+        // 且满速侧移的偏移期望值恰为 maxSideOffset（与旧行为的上限口径一致）。
+        // 方向：玩家向相机右方移动（lateralSpeed>0）→ 注视点向左偏 → 玩家显示在屏幕右侧（肩后视角）。
+        float lateralSpeed = Vector3.Dot(playerDelta / Mathf.Max(Time.deltaTime, 1e-5f), camRight);
+        if (Mathf.Abs(lateralSpeed) < lateralSpeedDeadzone) lateralSpeed = 0f;
+        // 闪避不建立侧向偏移（否则侧闪会把注视点瞬间甩到一边）；
+        // ★ 2026-10-14 起【攻击/卡肉期同样冻结】：攻击吸附突进的水平分量是脚本位移、不是玩家侧移意图。
+        //   实测它会驱动 aimSideOffset ⇒ 玩家屏内横向滑动（空挥晃动残量：X 极差 0.0115）。与闪避同一口径。
+        bool freezeLateral = dodging || forcedMove || IsPlayerAttacking;
+        if (freezeLateral) lateralSpeed = 0f;
 
-            // 首次按下：记录按下瞬间的偏移起点（判断本次是否反向跨中心）
-            if (!sideInputPrev)
-                sidePressStartX = offsetVec.x;
+        float strafeSpeed = Mathf.Max(maxStrafeSpeed, 0.01f);
+        // ★ 2026-10-12：补上限钳制。原式对 lateralSpeed > maxStrafeSpeed 线性外推（侧闪 13.6 m/s ⇒ 目标 2.7m，
+        //   实测偏移冲到 1.34，是文档承诺上限(0.6)的两倍多）⇒ 玩家被推到 −0.33 NDC 且长期不收敛。
+        float aimTarget = Mathf.Clamp(-lateralSpeed / strafeSpeed * maxSideOffset, -maxSideOffset, maxSideOffset);
+        float aimTau = Mathf.Abs(lateralSpeed) > 0f ? aimOffsetTau : aimRecenterTau;
+        float aimAlpha = 1f - Mathf.Exp(-Time.deltaTime / Mathf.Max(aimTau, 0.001f));
+        if (!freezeLateral)
+            aimSideOffset = Mathf.Lerp(aimSideOffset, aimTarget, aimAlpha);   // 闪避/攻击期间冻结（见上）
 
-            // 从起点到目标的距离决定时长：
-            //   - 跨中心（|target - sidePressStartX| > maxSideOffset，即反向）→ sideCrossTime
-            //   - 同向/初始（≤ maxSideOffset）→ sideBuildTime
-            float totalDist = Mathf.Abs(target - sidePressStartX);
-            float duration = totalDist > maxSideOffset ? sideCrossTime : sideBuildTime;
-            bool targetChanged = Mathf.Abs(sideMoveTargetX - target) > 0.001f;
+        // 【已删除】输入门控侧移建立/两段式回正逻辑（sideInput / sideSwitchGrace /
+        // sideFwdTransitionWindow / recenterFastSpeed / sideSmoothVel / sideInputPrev /
+        // sideRecenterBase 等）。判定量从"按键输入"改为"真实速度"后，这些分支及其全部调参
+        // 都不再需要。这些 [SerializeField] 字段保留仅为兼容场景序列化数据，不再被读取。
 
-            if (!sideInputPrev || targetChanged)
-                StartSideMove(target, duration);
-            UpdateSideMove();
-        }
-        else
-        {
-            // 回正：两段式——停止侧移瞬间立刻开始，先快速回正（无延迟），
-            // 到"总路程 65% 处"（基点）后转缓慢回正到 0。
-            // 特殊判定：松开侧移后 sideFwdTransitionWindow(0.2s) 内按了前/后键
-            // （左→左前→前的顺滑过渡），回正全程用慢速——不快速拉回镜头。
-            if (sideInputPrev)
-            {
-                sideRecenterBase = Mathf.Abs(offsetVec.x); // 刚停止，记录基准
-                sideReleaseTime = Time.time;
-            }
-            bool fwdTransition = Time.time - sideReleaseTime <= sideFwdTransitionWindow && fwdInput;
-            float pivot = sideRecenterBase * 0.65f; // 基点 = 总路程 65%
-            if (fwdTransition)
-            {
-                // 侧移→前/后衔接：全程慢速回正（顺滑过渡，不快速拉回）
-                offsetVec.x = Mathf.MoveTowards(offsetVec.x, 0f, recenterSpeed * Time.deltaTime);
-            }
-            else if (Mathf.Abs(offsetVec.x) > pivot)
-                offsetVec.x = Mathf.MoveTowards(offsetVec.x, 0f, recenterFastSpeed * Time.deltaTime);
-            else
-                offsetVec.x = Mathf.MoveTowards(offsetVec.x, 0f, recenterSpeed * Time.deltaTime);
-        }
-        sideInputPrev = sideInput;
-
-        // 侧向慢追：平滑的是"相对玩家的侧向偏移"，而非相机坐标系下的绝对侧向坐标。
-        // 旧实现 proxySideWorld 追 targetSide=Dot(targetXZ, camRight)（含玩家世界坐标的绝对投影），
-        // 只旋转视角（玩家静止、offsetVec≈0）时 camRight 随之旋转，该绝对投影会在
-        // ±|玩家世界坐标| 区间大幅摆动，低通量跟不上 → Proxy 绕着玩家甩动、再被 maxClampDist
-        // 拽回 → 表现为玩家静止旋转视角时的"碰撞感/卡顿"。
-        // 改为追相对侧向偏移 offsetVec.x 后：单独旋转相机（玩家不动）不改变被平滑量 → 旋转无抖；
-        // 玩家侧移时相对偏移仍以 sideProxySmooth 慢速建立 → 屏幕滑边观感不变。
-        // 前后向保持直接跟随（相机跟紧玩家前进/后退不出画）。
-        float targetSideRel = offsetVec.x;
-        float sideAlpha = 1f - Mathf.Exp(-(sideInput ? sideProxySmooth : sideProxyRecenterSmooth) * Time.deltaTime);
+        // ===== Proxy 位置 =====
+        // 侧向分量：
+        //   sideOffsetOnProxy = true  → 侧移由 Proxy 位置承担（旧模型，用于 A/B 对比实验）；
+        //   sideOffsetOnProxy = false → 侧向分量恒为 0：侧移完全由 PlayerCameraAimTarget 承担，
+        //     Proxy 只跟玩家（相机本体不横移）。速度驱动的 aimSideOffset 自带时间常数，
+        //     不再叠加 proxySideWorld 的第二层阻尼——旧实现"偏移先 0.12s 建立、Proxy 再 0.5s 追上"
+        //     的两级指数串联正是"侧移轨迹和模板不一样"的根源。
+        float targetSideRel = sideOffsetOnProxy ? -aimSideOffset : 0f;
+        float sideAlpha = 1f - Mathf.Exp(-sideProxySmooth * Time.deltaTime);
         proxySideWorld = Mathf.Lerp(proxySideWorld, targetSideRel, sideAlpha);
-        Vector3 newProxyXZ = currentPlayerXZ + camRight * proxySideWorld + camBack * offsetVec.y;
+
+        // ★ 2026-10-13 攻击跟随松弛（问题① C1-C4）：attackLocked 上移（原 followCap 处表达式，语义不变），
+        //   τ 与钳制共用同一条 attackRamp 一阶缓变（进出攻击同一时间常数；硬切=解除拽拉爆发，规格 §7 反例）。
+        bool attackLocked = IsPlayerAttacking || (HitstopManager.Instance != null && HitstopManager.Instance.IsFrozen);
+        float rampTarget = (enableAttackFollowRelax && attackLocked) ? 1f : 0f;
+        attackRamp += (rampTarget - attackRamp) * (1f - Mathf.Exp(-Time.deltaTime / Mathf.Max(followTauRampTau, 0.001f)));
+        float tauEff = Mathf.Lerp(followSmoothTau, followSmoothTau * attackFollowTauScale, attackRamp);
+        float clampEff = Mathf.Lerp(maxClampDist, maxClampDist * attackClampScale, attackRamp);
+
+        // ★★ 2026-10-13 根因修复：跟随【基础位置】本身做一阶平滑（τ = followSmoothTau）。
+        //    旧实现把相机直接钉在玩家原始 XZ（只有偏移做了平滑）⇒ 攻击 root motion / 闪避爆发 / 控制器修正
+        //    1:1 灌进相机；事后又靠"速度上限"去削，结果变成"滞后 + 事后追赶"——两种都是晃。
+        //    平滑后：位移仍是连续的（无上限、无追赶），只是把高频/瞬跳滤掉 → 这才是"不被动画拖动"的正确手段。
+        {
+            float baseAlpha = 1f - Mathf.Exp(-Time.deltaTime / Mathf.Max(tauEff, 0.001f));
+            smoothedBaseXZ = Vector2.Lerp(smoothedBaseXZ, new Vector2(currentPlayerXZ.x, currentPlayerXZ.z), baseAlpha);
+        }
+        Vector3 newProxyXZ = new Vector3(smoothedBaseXZ.x, 0f, smoothedBaseXZ.y) + camRight * proxySideWorld + camBack * offsetVec.y;
 
         // 全方向钳制：Proxy 与玩家的水平距离永不超过 maxClampDist
         Vector3 finalOffset = newProxyXZ - currentPlayerXZ;
-        if (finalOffset.magnitude > maxClampDist)
-            newProxyXZ = currentPlayerXZ + finalOffset.normalized * maxClampDist;
+        if (finalOffset.magnitude > clampEff)
+            newProxyXZ = currentPlayerXZ + finalOffset.normalized * clampEff;
+
+        // ★ 2026-10-12 跟随限速：抑制攻击/冲刺 root motion 的单帧瞬跳传导成镜头晃动。
+        //   实测：空挥攻击时玩家 transform 会出现单帧 0.33m（≈87 m/s）的瞬跳（正常冲刺只有 0.02m/帧），
+        //   而 Proxy 是"直接钉到玩家位置"没有位置平滑 ⇒ 相机被硬拽 0.33m ⇒ 用户看到的"轻微晃动"。
+        //   按【速度】限幅（与帧率无关）：正常跑 3 / 冲刺 6 m/s 完全不受影响；瞬跳被削平。
+        //   注意：只限制"跟随"，不改变偏移/钳制语义；真实的瞬移由上面的 teleportThreshold 分支吸附。
+        // ★ 2026-10-22：强制位移（破防击退/招架反应）期间不限速——Proxy 已直钉玩家，限速反而制造滞后。
+        if (!forcedMove)
+        {
+            Vector3 curXZ = Flatten(transform.position);
+            Vector3 stepVec = new Vector3(newProxyXZ.x, 0f, newProxyXZ.z) - curXZ;
+            // ★ 2026-10-12 自适应跟随上限（取代"闪避特例放行到 25m/s"）：
+            //   上限 = max(基础上限, 玩家【低通后】水平速度 × 1.2)。
+            //   为什么这样分：闪避是"平滑加速到 ~14 m/s 并持续 ~0.3s"的位移 ⇒ 低通速度真的到 14 ⇒ 上限抬到 17 ⇒ 跟得上；
+            //   而攻击 root motion 是 1~2 帧的位置不连续（瞬时 40~350 m/s，但低通速度只有几 m/s）⇒ 基础上限生效、被削平。
+            //   旧写法（闪避期间一律放行到 25m/s）会把攻击瞬跳也放进来 = 用户报的"闪避+空挥时相机轻微晃动"。
+            //   攻击/卡肉期间【不抬升】：攻击 root motion 的位移是"动画带着走"，不该让镜头跟着抖
+            //   （用户报的"闪避+空挥攻击时相机轻微晃动"）；只按基础上限跟，事后正常追上。
+            //   【2026-10-13 更新】攻击期防晃改由上方 τ/钳制缓变承担（attackFollowTauScale/attackClampScale/followTauRampTau/attackRamp），
+            //   attackFollowSpeed=30 现为纯安全网；历史「压到 2.5」的滞后+事后追赶=已废弃设计（失败史：更晃）。
+            float followCap = attackLocked ? Mathf.Max(0.5f, attackFollowSpeed) : Mathf.Max(maxFollowSpeed, playerPlanarSpeed * 1.2f);
+            float maxStep = Mathf.Max(0.001f, followCap) * Mathf.Max(Time.deltaTime, 1e-5f);
+            if (stepVec.magnitude > maxStep)
+                newProxyXZ = curXZ + stepVec.normalized * maxStep;
+        }
 
         float newY = SmoothProxyY(playerTransform.position.y);
         transform.position = new Vector3(newProxyXZ.x, newY, newProxyXZ.z);
@@ -223,9 +285,62 @@ public class CameraFollowProxy : MonoBehaviour
         lastPlayerXZ = currentPlayerXZ;
     }
 
+    [Header("3C 重构：位置/瞄准解耦")]
+    [Tooltip("侧向偏移是否仍推动 Proxy 位置。关闭（默认）时侧向偏移只作用于瞄准点——相机本体不横移，玩家在屏幕上偏移、观察方向随之转动（终末地/魂系观感）")]
+    [SerializeField] private bool sideOffsetOnProxy = false;
+    [Tooltip("速度→侧向偏移 的响应时间常数（秒）：越小偏移跟随速度越快。0.15s ≈ 3m/s 满速侧移时偏移达上限")]
+    [SerializeField] private float aimOffsetTau = 0.15f;
+    [Tooltip("侧向偏移回正时间常数（秒）：角色实际停止后瞄准点回正中线。比建立略快，避免停止后镜头还在慢慢摆")]
+    [SerializeField] private float aimRecenterTau = 0.12f;
+    [Tooltip("侧向速度死区（米/秒）：低于此值不产生偏移，滤掉角色微小修正/动画位移残留")]
+    [SerializeField] private float lateralSpeedDeadzone = 0.15f;
+    [Tooltip("满偏移参考速度（米/秒）：玩家侧向速度达到此值时瞄准点偏移达 maxSideOffset。应与 PlayerMove.runSpeed 同口径（3），冲刺时会自然超过上限被钳住")]
+    [SerializeField] private float maxStrafeSpeed = 3f;
+
     [Header("分轴传导模型")]
     [Tooltip("全方向钳制距离（米）：Proxy 与玩家水平距离的上限")]
     [SerializeField] private float maxClampDist = 0.8f;
+
+    [Tooltip("【跟随限速】Proxy 跟随玩家的最大速度（米/秒）：玩家单帧位移超过 该值×dt 时，Proxy 按该速度跟。\n" +
+             "2026-10-12 新增：攻击/冲刺时玩家 transform 会出现单帧 0.33m（≈87 m/s）的 root motion 瞬跳，\n" +
+             "Proxy 原本直接钉到玩家位置 ⇒ 相机被硬拽一下（用户报的「冲刺空挥时轻微晃动」）。\n" +
+             "奔跑 3 / 冲刺 6 ⇒ 15 对正常移动零影响；瞬移仍由 teleportThreshold 分支吸附。")]
+    [SerializeField] private float maxFollowSpeed = 30f;
+
+    [Tooltip("【跟随平滑时间常数】（秒）：Proxy 基础位置对玩家 XZ 的一阶平滑。0 = 关闭平滑 = 逐帧 1:1 钉住玩家（3C大改前的行为）。\n" +
+             "⚠ 2026-10-13 实测结论：任何非零 τ 都会让「玩家屏内相对位置」在攻击/闪避位移期间变化 = 用户看到的晃动。\n" +
+             "空挥攻击实测（玩家前移1.43m）：τ=0.03 ⇒ 屏内Y极差 0.0236 / Proxy滞后 0.634m；τ=0 ⇒ 屏内Y极差 0.0016 / 滞后 0.041m。\n" +
+             "注意「相机绝对 jerk」反而变大（350 vs 40 m/s²）——但相机与玩家同步移动，玩家屏内几乎不动 ⇒ 观感稳定。\n" +
+             "改大此值会让镜头更「飘」但人物在屏内滑动，勿再调大。")]
+    [SerializeField] private float followSmoothTau = 0f;
+
+    [Tooltip("攻击/卡肉期间跟随 τ 放大倍数。⚠ 已退役为 1：τ=0 后本项无意义；历史上取 8 会让攻击期滞后暴增（实测 Proxy 滞后 0.961m、玩家屏内滑动），正是用户报的「空挥晃动」根因之一")]
+    [SerializeField] private float attackFollowTauScale = 1f;
+
+    [Tooltip("攻击/卡肉期间 maxClampDist 放大倍数。⚠ 已退役为 1：τ=0 后无滞后，不需要放宽钳制（放宽反而允许相机远离玩家）")]
+    [SerializeField] private float attackClampScale = 1f;
+
+    [Tooltip("attackRamp 一阶缓变时间常数（秒），进出攻击共用。禁止设 0：0=硬切=解除瞬间滞后 2.4m 撞回 0.8m 钳制=拽拉爆发（模型反例见 §7/§13）")]
+    [SerializeField] private float followTauRampTau = 0.35f;
+
+    [Tooltip("攻击期跟随松弛总开关。⚠ 已关闭(false)：2026-10-13 实测该松弛会让玩家在攻击位移期间屏内滑动（空挥晃动）。开启=回滚到 3c大改6 的攻击期松弛行为（复测 A/B 用）")]
+    [SerializeField] private bool enableAttackFollowRelax = false;
+
+    [Tooltip("【攻击期间跟随上限】攻击/卡肉时 Proxy 的跟随速度（米/秒）。现值 30 = 纯安全网。\n" +
+             "攻击期防晃由 τ/钳制缓变承担（attackFollowTauScale/attackClampScale/followTauRampTau/enableAttackFollowRelax）。\n" +
+             "历史「压到 2.5」的滞后+事后追赶为已废弃设计（失败史：更晃），勿复归。")]
+    [SerializeField] private float attackFollowSpeed = 30f;
+
+    /// <summary>攻击/卡肉期间的跟随上限（供注视点同口径使用）。</summary>
+    public float AttackFollowSpeed => attackFollowSpeed;
+
+    // 注（2026-10-12）：原 dodgeFollowSpeed（闪避期间放行到 25m/s）已删除——
+    //   它让攻击 root motion 的单帧瞬跳也能通过（用户报"闪避+空挥时相机轻微晃动"）。
+    //   现在改为按【低通后的玩家水平速度】自适应抬高上限（见 UpdateProxyPosition 内 followCap）。
+
+    // 注（2026-10-12）：原 dodgeOffsetReleaseSpeed（闪避期间回收偏移）已删除——
+    //   实测"回收"会让玩家先回屏幕中心再跳回原位（未锁定）、并让锁定态构图镜像大幅甩动。
+    //   现在闪避期间偏移一律【冻结】，不需要回收速度参数。
     [Tooltip("玩家帧位移低通系数（越大越紧跟原始移动，越小越平滑。8=充分消除向后走残余高频）")]
     [SerializeField] private float deltaSmooth = 12f;
     [Tooltip("停止移动后镜头缓慢回正的速度（越大回正越快）")]
@@ -236,24 +351,36 @@ public class CameraFollowProxy : MonoBehaviour
     // 兼容旧接口（IsProxyMoving 供取景修正暂停判定）
 
     [Header("统一偏移模型")]
+    [Tooltip("硬控强制位移（破防击退 / 招架反应）期间【已有】前后偏移的回收速度（米/秒）：0 = 只冻结不回收。\n" +
+             "为什么需要：偏移若在破防前就已存在（例如刚往后走过），只冻结会让相机整段停在原地、人物自己后退；\n" +
+             "1~3 m/s 可在击退段（约 1.8s）内把相机连续拉回玩家，不产生跳变。\n" +
+             "调大 = 相机更快贴回玩家；调小 = 更接近旧观感（相机不动）。\n" +
+             "【在哪里配置】场景物体 CameraFollowProxy 上的本组件")]
+    [SerializeField] private float forcedOffsetRecoverSpeed = 2f;
+
+    [Tooltip("强制位移（破防击退 / 招架反应）的上升沿直接把残留前后偏移归零、基础位置直钉玩家（默认开）。\n" +
+             "为什么需要：击退只有 0.35m、持续 1.8s，2 m/s 的软收追不上，实测残留 dProxyPlayer 0.076m\n" +
+             "（＝玩家被多拉近 7cm）。开启后强制位移段内 Proxy 与玩家严格 1:1。\n" +
+             "关掉 = 回到只按 forcedOffsetRecoverSpeed 软收（旧行为，A/B 对比用）。\n" +
+             "【在哪里配置】场景物体 CameraFollowProxy 上的本组件")]
+    [SerializeField] private bool hardSnapOnForcedMove = true;
+
     [Tooltip("后退偏移上限（米）：向后跑时人物偏离屏幕中心的最大距离")]
     [SerializeField] private float offsetHoldMax = 0.6f;
-    [Tooltip("前冲偏移收缩速度（米/秒）：前冲时 Proxy 快速贴回玩家，比例不变")]
+    [Tooltip("（已弃用）前进偏移收缩速度：已被 offsetYSmoothTime 的 SmoothDamp 收敛取代，保留仅为兼容")]
     [SerializeField] private float offsetShrinkSpeedMoving = 10f;
     [Tooltip("侧向偏移上限（米）：侧移时人物偏离屏幕中心的最大距离")]
     [SerializeField] private float maxSideOffset = 0.6f;
-    [Tooltip("侧移建立时长（秒）：按下 A/D 后，S 曲线平滑抵达同侧边缘（起止零速，无突进）")]
-    [SerializeField] private float sideBuildTime = 0.2f;
-    [Tooltip("反向切换时长（秒）：从一侧突然转向另一侧时，一次 S 曲线平滑跨过中心到对侧边缘")]
-    [SerializeField] private float sideCrossTime = 0.3f;
+    [Tooltip("侧移平滑时间（秒）：SmoothDamp 半程时间——按下 A/D 建立偏移、A/D 交替换向共用（速度跨帧连续，交替必经中间不跳变）")]
+    [SerializeField] private float sideSmoothTime = 0.12f;
+    [Tooltip("换向宽限（秒）：松开 A/D 后此时间内再次按下（A/D 交替的输入间隙帧），偏移保持不回正，等待反向续接")]
+    [SerializeField] private float sideSwitchGrace = 0.1f;
     [Tooltip("停止侧移后回正时长（秒）：easeOut 先快后慢回到中心（无两段速度突变）")]
     [SerializeField] private float recenterTime = 0.6f;
-    [Tooltip("侧向偏移单帧最大变化（米/帧）：硬上限钳制，任何分支/重启都不产生瞬间跳变（突进感根源）")]
+    [Tooltip("侧向偏移单帧最大变化（米/标准帧）：硬上限钳制，任何分支都不产生瞬间跳变（按帧率归一）")]
     [SerializeField] private float maxSideDeltaPerFrame = 0.03f;
-    [Tooltip("侧向 Proxy 慢速平滑系数：相机横移缓慢平滑追玩家侧移（越小越慢；玩家屏幕偏移仍快——玩家快滑到侧边，相机缓慢横移）")]
-    [SerializeField] private float sideProxySmooth = 2f;
-    [Tooltip("回正时侧向 Proxy 平滑系数：设高值让 Proxy 直接跟随偏移回正（无'延迟一会才回正'；回正节奏由两段式 MoveTowards 控制）")]
-    [SerializeField] private float sideProxyRecenterSmooth = 30f;
+    [Tooltip("侧向 Proxy 慢速平滑系数：仅在 sideOffsetOnProxy=true（旧模型对比）时生效——Proxy 位置慢追侧向偏移")]
+    [SerializeField] private float sideProxySmooth = 30f;
     [Tooltip("侧移→前/后衔接窗口（秒）：松开侧移后此时间内按了前/后键，回正全程用慢速（左→左前→前顺滑过渡，不快速拉回镜头）")]
     [SerializeField] private float sideFwdTransitionWindow = 0.2f;
     [Tooltip("回正快段速度（米/秒）：保留字段（旧两段式已弃用，仅作参考）")]
@@ -261,16 +388,17 @@ public class CameraFollowProxy : MonoBehaviour
 
     private Vector2 offsetVec; // 当前偏移（X=侧向，Y=前后，相对相机朝向）
 
-    // 侧向平滑运动段（时间插值）：记录起点/终点/开始时间/时长/曲线类型
-    private float sideMoveStartX;
-    private float sideMoveTargetX;
-    private float sideMoveStartTime;
-    private float sideMoveDuration;
-    private bool sideMoveEaseOut; // true=easeOut(回正) false=smoothstep(建立/反向)
-    private bool sideMoving; // 是否处于侧向运动段（建立/反向/回正）
+    // 前进收缩 SmoothDamp 状态（后走积累的 Y 偏移切回前进时平滑收敛，防跳变）
+    private float offsetYVel;
+    [Tooltip("前进收缩平滑时间（秒）：后走偏移切回前进时的 SmoothDamp 半程时间")]
+    [SerializeField] private float offsetYSmoothTime = 0.12f;
+
+    // 侧向 SmoothDamp 速度状态（跨帧连续——A/D 交替换向时自动反向平滑，无重启）
+    private float sideSmoothVel;
+    // 上一帧是否按下侧移（A/D）——回正基准记录用
     private bool sideInputPrev;
-    // 按下侧移瞬间的偏移起点（判断本次是否反向跨中心 → 决定时长）
-    private float sidePressStartX;
+    // 最近一次松开侧移的时间（换向宽限/侧移→前/后衔接判定用）
+    private float sideInputOffTime = -999f;
     // 两段式回正：停止侧移时的偏移基准（基点 = 基准 × 65%）
     private float sideRecenterBase;
     // 最近一次松开侧移的时间（侧移→前/后衔接判定用）
@@ -341,51 +469,119 @@ public class CameraFollowProxy : MonoBehaviour
     }
 
     /// <summary>
-    /// 启动一段侧向平滑运动：从当前偏移到 target，时长 duration。
-    /// smoothstep（起止零速）用于建立/反向——无突进感；
-    /// easeOut（先快后慢）用于回正——停下后快速靠近、接近中心缓慢（无两段速度突变）。
+    /// 吸附到玩家（瞬移/闪避/重生/交还时调用），清除滞后与残留偏移。
+    /// 侧向瞄准偏移必须一起清零：瞬移后若保留旧偏移，瞄准点会挂在玩家侧方一段时间
+    /// （一阶低通要 0.36s 才收干净），表现为"刚落地镜头歪着"。
     /// </summary>
-    private void StartSideMove(float target, float duration, bool easeOut = false)
-    {
-        sideMoveStartX = offsetVec.x;
-        sideMoveTargetX = target;
-        sideMoveStartTime = Time.time;
-        sideMoveDuration = Mathf.Max(duration, 0.001f);
-        sideMoveEaseOut = easeOut;
-        sideMoving = true;
-    }
-
-    /// <summary>
-    /// 推进侧向平滑运动段：按 smoothstep / easeOut 插值当前偏移，
-    /// 并钳制单帧变化（硬上限）——任何分支/重启都不会产生瞬间跳变（突进感根源）。
-    /// </summary>
-    private void UpdateSideMove()
-    {
-        if (!sideMoving) return;
-        float t = (Time.time - sideMoveStartTime) / sideMoveDuration;
-        t = Mathf.Clamp01(t);
-        float s;
-        if (sideMoveEaseOut)
-            s = 1f - (1f - t) * (1f - t); // easeOut：先快后慢
-        else
-            s = t * t * (3f - 2f * t);     // smoothstep：起止零速
-        float newX = Mathf.Lerp(sideMoveStartX, sideMoveTargetX, s);
-
-        // 单帧钳制：偏移每帧变化不超过 maxSideDeltaPerFrame（米/帧）
-        float delta = newX - offsetVec.x;
-        float maxDelta = maxSideDeltaPerFrame;
-        if (Mathf.Abs(delta) > maxDelta)
-            newX = offsetVec.x + Mathf.Sign(delta) * maxDelta;
-        offsetVec.x = newX;
-
-        if (t >= 1f)
-            sideMoving = false; // 到达终点，停止运动段
-    }
-
     public void SnapToPlayer()
     {
         if (playerTransform == null) return;
         transform.position = playerTransform.position;
+        smoothedBaseXZ = new Vector2(playerTransform.position.x, playerTransform.position.z);
+        proxySideWorld = 0f;
+        offsetVec = Vector2.zero;
+        aimSideOffset = 0f;
+        playerPlanarSpeed = 0f;
+        smoothedDelta = Vector2.zero;
+        smoothedProxyY = playerTransform.position.y;
+        yFrozen = false;
+        yAnchor = playerTransform.position.y;
+        yAnchorSet = true;
+    }
+
+    /// <summary>
+    /// 瞄准点相对玩家的世界偏移（当前只有侧向分量）。
+    /// PlayerCameraAimTarget 每帧读取：aimPos = 玩家 + CameraRight * AimSideOffset。
+    /// 语义：「相机注视点相对玩家身躯的偏移」，正值 = 注视点在玩家右侧。
+    /// </summary>
+    public Vector3 AimOffsetWorld =>
+        currentCamRight * aimSideOffset;
+
+    /// <summary>瞄准侧向偏移标量（米，沿相机右轴）。正值 = 注视点在玩家右侧。</summary>
+    public float AimSideOffset => aimSideOffset;
+
+    /// <summary>玩家真实水平速度（米/秒，低通后）。攻击/硬直/停手时为 0。</summary>
+    public float PlayerPlanarSpeed => playerPlanarSpeed;
+
+    /// <summary>
+    /// Proxy 的平滑世界 Y。瞄准点的基线高度必须用它而不是玩家原始 Y——
+    /// SmoothProxyY 专为吸收 root motion 的下蹲/起身（闪避·冲刺）Y 突变而存在，
+    /// 若注视点直接吃玩家原始 Y，那部分抖动会绕开平滑从垂直方向漏回镜头。
+    /// </summary>
+    public float SmoothedY => transform.position.y;
+
+    private Vector2 smoothedBaseXZ;   // 基础位置的平滑值（相机/注视点共用的跟随基准）
+    private float attackRamp;         // 攻击跟随松弛缓变状态（0=平时 / 1=攻击·卡肉），进出共用 followTauRampTau
+
+    /// <summary>
+    /// 平滑后的跟随基准位置（XZ，Y=0）。注视点必须吃同一个值——否则相机位置平滑了、注视点还是吃玩家原始
+    /// 位置，视线照样被 root motion 拽（这正是"位置平滑了但还在晃"的原因）。
+    /// </summary>
+    public Vector3 SmoothedBaseXZ => new Vector3(smoothedBaseXZ.x, 0f, smoothedBaseXZ.y);
+
+    private Vector3 currentCamRight = Vector3.right;
+    private float aimSideOffset;
+    private float playerPlanarSpeed;
+
+    private PlayerDodge playerDodge;
+    private bool playerDodgeResolved;
+
+    /// <summary>
+    /// 玩家是否正在闪避。闪避是【主动】的爆速位移（实测 13.6 m/s），语义上与"受击/攻击的 root motion 瞬跳"不同：
+    /// 前者必须让镜头跟上、且不参与偏移建模（用户预期：闪避不影响构图）；后者必须被限速削掉。
+    /// 懒解析：PlayerDodge 由玩家物体提供，Proxy 的 Start 顺序不定。
+    /// </summary>
+    private PlayerAttack playerAttack;
+    private bool playerAttackResolved;
+
+    /// <summary>玩家是否正在攻击（含卡肉）。攻击期间不允许"按实际速度抬高跟随上限"——见 followCap。</summary>
+    public bool IsPlayerAttacking
+    {
+        get
+        {
+            if (!playerAttackResolved)
+            {
+                playerAttackResolved = true;
+                if (playerTransform != null) playerAttack = playerTransform.GetComponent<PlayerAttack>();
+            }
+            return playerAttack != null && playerAttack.IsAttacking;
+        }
+    }
+
+    public bool IsPlayerDodging
+    {
+        get
+        {
+            if (!playerDodgeResolved)
+            {
+                playerDodgeResolved = true;
+                if (playerTransform != null) playerDodge = playerTransform.GetComponent<PlayerDodge>();
+            }
+            return playerDodge != null && playerDodge.IsDodging;
+        }
+    }
+
+    private PlayerGuardController playerGuard;
+    private bool playerGuardResolved;
+
+    /// <summary>
+    /// 玩家是否处于「硬控强制位移」状态（破防击退 / 招架·格挡反应）。
+    /// 这类位移是脚本击退或动画强加的，不是玩家的移动意图 ⇒ 不参与偏移建模。
+    /// 反例（用户 2026-10-17 报）：破防击退被当成「后走」⇒ offsetVec.y 建到 0.6m ⇒ 相机停在原地、
+    /// 人物自己往后退 ⇒ 观感「相机完全不动、玩家跑出去」。
+    /// 懒解析：PlayerGuardController 在玩家物体上，Proxy 的 Start 顺序不定。
+    /// </summary>
+    public bool IsPlayerForcedDisplacement
+    {
+        get
+        {
+            if (!playerGuardResolved)
+            {
+                playerGuardResolved = true;
+                if (playerTransform != null) playerGuard = playerTransform.GetComponent<PlayerGuardController>();
+            }
+            return playerGuard != null && playerGuard.IsHardControlLocked;
+        }
     }
 
     /// <summary>

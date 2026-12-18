@@ -21,6 +21,13 @@ namespace Script.Base.BattleAttribute
         [Tooltip("当前攻击段的伤害（由 PlayerAttack 按连段设置，-1=用 baseDamage）")]
         private float currentAttackDamage = -1f;
 
+        [Tooltip("当前招式的伤害倍率（BOSS 侧由 BossSkillTable 的「伤害倍率」驱动；< =0 视为 1）。" +
+                 "结算顺序：(基础/当前段伤害 + damageBonus) × 本倍率 × 战意凌然加成")]
+        [SerializeField] private float currentDamageMultiplier = 1f;
+
+        [Tooltip("当前攻击的冲击力（打断判定对抗值：普攻每刀 1、突刺 skillImpact、大招 ultimateImpact；0=永不打断）")]
+        private float currentAttackImpact = 0f;
+
         [Header("角色引用")]
         [Tooltip("角色根物体引用（可选，用于扩展功能）")]
         public GameObject owner;
@@ -35,22 +42,43 @@ namespace Script.Base.BattleAttribute
         [Tooltip("体力组件（在同一物体或父物体上）")]
         private Stamina stamina;
 
+        [Tooltip("战意组件（在同一物体或父物体上，可选）")]
+        private BattleWill battleWill;
+
+        [Tooltip("失衡值组件（在同一物体或父物体上，可选）")]
+        private Poise poise;
+
         // 便捷访问属性
         public Health Health => health;
         public Mana Mana => mana;
         public Stamina Stamina => stamina;
+        public BattleWill BattleWill => battleWill;
+        public Poise Poise => poise;
 
         /// <summary>
-        /// 实现IDamageProvider接口
+        /// 实现IDamageProvider接口。
+        /// 战意凌然（will≥100）时伤害按 burstAttackBuff 百分比加成（PlayerBattleWill 表）。
         /// </summary>
         public int GetDamage()
         {
-            if (currentAttackDamage > 0f)
+            float dmg = currentAttackDamage > 0f ? currentAttackDamage : baseDamage;
+            dmg += damageBonus;
+            // 招式伤害倍率（BOSS 配表 BossSkills 的「伤害倍率」；玩家侧恒为 1，不影响普攻/技能）
+            if (currentDamageMultiplier > 0f) dmg *= currentDamageMultiplier;
+            if (battleWill != null && battleWill.CanBurst())
             {
-                // 连段攻击伤害（float，取整）+ 加成
-                return Mathf.RoundToInt(currentAttackDamage + damageBonus);
+                dmg *= 1f + battleWill.burstAttackBuff / 100f;
             }
-            return baseDamage + damageBonus;
+            return Mathf.RoundToInt(dmg);
+        }
+
+        /// <summary>
+        /// 设置当前招式的伤害倍率（BOSS 侧由 BossAIController 出招时按 BossSkills 表写入）。
+        /// <=0 视为 1（未配置）；每次出招都会覆盖写，天然防残留。
+        /// </summary>
+        public void SetDamageMultiplier(float multiplier)
+        {
+            currentDamageMultiplier = multiplier > 0f ? multiplier : 1f;
         }
 
         /// <summary>
@@ -59,6 +87,22 @@ namespace Script.Base.BattleAttribute
         public void SetCurrentAttackDamage(float damage)
         {
             currentAttackDamage = damage;
+        }
+
+        /// <summary>
+        /// 设置当前攻击的冲击力（普攻每刀 0、突刺/大招施放侧调用；每刀覆盖写天然防残留）。
+        /// </summary>
+        public void SetCurrentAttackImpact(float impact)
+        {
+            currentAttackImpact = impact;
+        }
+
+        /// <summary>
+        /// 读取当前攻击的冲击力（CombatHandler 命中结算时调用，与 BOSS 强韧度比较决定打断）。
+        /// </summary>
+        public float GetAttackImpact()
+        {
+            return currentAttackImpact;
         }
 
         /// <summary>
@@ -127,6 +171,12 @@ namespace Script.Base.BattleAttribute
             {
                 Debug.Log($"[BattleAttributes] 成功获取Stamina组件", this);
             }
+
+            // BattleWill是可选的（玩家战意）
+            battleWill = GetComponent<BattleWill>();
+
+            // Poise是可选的（失衡值，BOSS 侧）
+            poise = GetComponent<Poise>();
         }
     }
 }

@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Reflection;
+using Script.Base.BattleAttribute;
 using Script.Base.Hitbox;
 using UnityEngine;
 
@@ -54,9 +55,14 @@ public class BossConfigApplier : MonoBehaviour
 
         appliedCount = 0;
 
-        // 字段名直接匹配（无前缀）：决策字段进 ai，阻挡进 blocker，受击/移动进各自组件
+        // 字段名直接匹配（无前缀）：决策字段进 ai，阻挡进 blocker，受击/移动进各自组件，
+        // 失衡/血量进 BattleAttributes 物体上的 Health/Poise
         ApplyToObject(ai);
         ApplyToObject(blocker);
+        ApplyToObject(GetComponentInChildren<Health>(true));
+        ApplyToObject(GetComponentInChildren<Poise>(true));
+        // BattleAttributes：BOSS 每刀伤害走表（BossBase 表 baseDamage）；表里没有该键时保持场景值
+        ApplyToObject(GetComponentInChildren<BattleAttributes>(true));
 
         if (logReload)
         {
